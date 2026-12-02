@@ -1,0 +1,30 @@
+# Global cubic P-spline (no segmentation): 20 position & 20 rotation controls
+# with second-difference penalties. Robust general-purpose choice for continuous motion.
+method: spline
+
+spline:
+  degree: 3
+  iterations: 1600
+  learning_rate: 0.015
+  position_control_points: 20
+  rotation_control_points: 20
+  position_fit_weight: 1.0
+  rotation_fit_weight: 1.0
+  position_smooth_weight: 0.02
+  rotation_smooth_weight: 0.02
+  fix_endpoints: true
+  endpoint_weight: 100.0
+  separate_height: false
+  up_vector: null
+  height_control_points: 6
+  height_smooth_weight: 0.0
+  robust_position_delta: 0.0
+  gradient_clip: 100.0
+  save_every: 50
+  seed: 12345
+
+  stationary:
+    enabled: false
+
+  motion_segmentation:
+    enabled: false

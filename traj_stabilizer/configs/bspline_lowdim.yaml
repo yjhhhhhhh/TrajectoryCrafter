@@ -1,0 +1,30 @@
+# Low-dimensional cubic B-spline (8 position / 12 rotation controls).
+# Strong structural low-pass filtering for high-frequency shaky footage.
+method: spline
+
+spline:
+  degree: 3
+  iterations: 1200
+  learning_rate: 0.02
+  position_control_points: 8
+  rotation_control_points: 12
+  position_fit_weight: 1.0
+  rotation_fit_weight: 1.0
+  position_smooth_weight: 0.0
+  rotation_smooth_weight: 0.0
+  fix_endpoints: true
+  endpoint_weight: 100.0
+  separate_height: false
+  up_vector: null
+  height_control_points: 5
+  height_smooth_weight: 0.0
+  robust_position_delta: 0.0
+  gradient_clip: 100.0
+  save_every: 50
+  seed: 12345
+
+  stationary:
+    enabled: false
+
+  motion_segmentation:
+    enabled: false

@@ -1,0 +1,63 @@
+# Recommended default: independent automatic stationary-state detection for
+# translation and orientation + piecewise cubic P-spline + SO(3) geodesic anchors.
+method: spline
+
+spline:
+  degree: 3
+  iterations: 1600
+  learning_rate: 0.015
+  position_control_points: 20
+  rotation_control_points: 20
+  position_fit_weight: 1.0
+  rotation_fit_weight: 1.0
+  position_smooth_weight: 0.02
+  rotation_smooth_weight: 0.02
+  fix_endpoints: true
+  endpoint_weight: 100.0
+  separate_height: false
+  robust_position_delta: 0.0
+  gradient_clip: 100.0
+  save_every: 50
+  seed: 12345
+
+  stationary:
+    enabled: false
+
+  motion_segmentation:
+    enabled: true
+    mode: auto
+
+    # Translation stationary detection (normalized displacement per frame)
+    median_window: 5
+    smooth_window: 15
+    translation_enter_threshold: 0.0005
+    translation_exit_threshold: 0.0012
+    min_stationary_frames: 12
+    min_moving_frames: 6
+    fps: 30.0
+    position_control_points_per_second: 4.0
+    min_position_control_points: 8
+    max_position_control_points: 24
+    zero_transition_velocity: true
+    zero_transition_acceleration: true
+    position_anchor_mode: robust_mean
+    robust_mad_scale: 3.5
+    manual_stationary_intervals: []
+    manual_moving_intervals: []
+
+    # Independent rotation stationary detection (SO(3) geodesic deg/frame)
+    rotation_enabled: true
+    rotation_median_window: 5
+    rotation_smooth_window: 15
+    rotation_enter_threshold_deg: 0.05
+    rotation_exit_threshold_deg: 0.15
+    rotation_min_stationary_frames: 12
+    rotation_min_moving_frames: 6
+    rotation_control_points_per_second: 4.0
+    min_rotation_control_points: 8
+    max_rotation_control_points: 24
+    rotation_zero_transition_velocity: true
+    rotation_zero_transition_acceleration: true
+    rotation_anchor_mode: geodesic_mean
+    manual_rotation_stationary_intervals: []
+    manual_rotation_moving_intervals: []

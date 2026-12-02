@@ -1,0 +1,19 @@
+# Geometry-only frame-wise StabiGS trajectory optimizer (no 3DGS required):
+# L_smooth (velocity + acceleration) + L_prox + endpoint anchor + SO(3) Laplacian post-smoothing.
+method: frame_smooth
+
+frame_smooth:
+  iterations: 1000
+  learning_rate: 0.01
+  gamma_smooth: 10000.0
+  gamma_prox: 0.1
+  wrot: 10.0
+  beta: 0.8
+  anchor_endpoints: true
+  endpoint_weight: 100.0
+  post_smooth_iterations: 10
+  post_smooth_lambda_t: 0.15
+  post_smooth_lambda_r: 0.10
+  post_smooth_keep_endpoints: true
+  save_every: 50
+  seed: 12345

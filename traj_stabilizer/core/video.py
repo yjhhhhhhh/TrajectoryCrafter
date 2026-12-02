@@ -1,0 +1,93 @@
+from __future__ import annotations
+
+import logging
+import shutil
+import subprocess
+from pathlib import Path
+
+log = logging.getLogger(__name__)
+
+
+def extract_frames(
+    video_path: str | Path,
+    out_dir: str | Path,
+    fps: float | None = None,
+    stride: int = 1,
+    max_frames: int | None = None,
+) -> list[Path]:
+    """Extract video frames to zero-padded PNG files.
+
+    Uses ffmpeg when available and no custom stride/max_frames filtering is needed;
+    otherwise falls back to OpenCV VideoCapture so it works even without ffmpeg.
+    """
+    video_path = Path(video_path)
+    out_dir = Path(out_dir)
+    if not video_path.is_file():
+        raise FileNotFoundError(f"Input video not found: {video_path}")
+
+    out_dir.mkdir(parents=True, exist_ok=True)
+    for old in out_dir.glob("*.png"):
+        old.unlink()
+
+    use_ffmpeg = (
+        shutil.which("ffmpeg") is not None
+        and int(stride) == 1
+        and max_frames is None
+    )
+    if use_ffmpeg:
+        vf: list[str] = []
+        if fps is not None and fps > 0:
+            vf = ["-vf", f"fps={fps}"]
+        cmd = [
+            "ffmpeg",
+            "-y",
+            "-i",
+            str(video_path),
+            *vf,
+            "-vsync",
+            "0",
+            str(out_dir / "%06d.png"),
+        ]
+        log.info("Running: %s", " ".join(cmd))
+        proc = subprocess.run(
+            cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True
+        )
+        if proc.returncode != 0:
+            raise RuntimeError(
+                f"ffmpeg failed ({proc.returncode}):\n{' '.join(cmd)}\n{proc.stdout}"
+            )
+        return sorted(out_dir.glob("*.png"))
+
+    import cv2
+
+    cap = cv2.VideoCapture(str(video_path))
+    if not cap.isOpened():
+        raise RuntimeError(f"Failed to open video via OpenCV: {video_path}")
+    src_fps = float(cap.get(cv2.CAP_PROP_FPS) or 30.0)
+    step = max(1, int(stride))
+    if fps is not None and fps > 0 and src_fps > 0:
+        step = max(1, int(round(src_fps / float(fps))))
+
+    saved: list[Path] = []
+    idx = 0
+    out_idx = 1
+    try:
+        while True:
+            ok, frame = cap.read()
+            if not ok:
+                break
+            if idx % step == 0:
+                dst = out_dir / f"{out_idx:06d}.png"
+                cv2.imwrite(str(dst), frame)
+                saved.append(dst)
+                out_idx += 1
+                if max_frames is not None and len(saved) >= int(max_frames):
+                    break
+            idx += 1
+    finally:
+        cap.release()
+
+    if not saved:
+        raise RuntimeError(f"No frames extracted from {video_path}")
+    log.info("Extracted %d frames to %s", len(saved), out_dir)
+    return saved
