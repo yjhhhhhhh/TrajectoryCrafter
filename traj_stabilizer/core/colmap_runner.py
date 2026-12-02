@@ -3,6 +3,7 @@ from __future__ import annotations
 import logging
 import os
 import shutil
+import struct
 import subprocess
 from pathlib import Path
 
@@ -51,7 +52,17 @@ def _first_supported_option(
     return []
 
 
-def _normalize_sparse_to_zero(sparse: Path) -> Path:
+def _read_num_reg_images_bin(images_bin: Path) -> int:
+    if not images_bin.is_file() or images_bin.stat().st_size < 8:
+        return 0
+    with open(images_bin, "rb") as fid:
+        return int(struct.unpack("<Q", fid.read(8))[0])
+
+
+def _select_best_sparse_model(
+    sparse: Path, total_images: int | None = None
+) -> tuple[Path, int]:
+    """Select the COLMAP sub-model with the most registered images."""
     sparse0 = sparse / "0"
     root_bins = [
         sparse / "cameras.bin",
@@ -63,32 +74,65 @@ def _normalize_sparse_to_zero(sparse: Path) -> Path:
         for p in sparse.glob("*.bin"):
             shutil.move(str(p), sparse0 / p.name)
 
-    if not (sparse0 / "cameras.bin").exists():
-        model_dirs = sorted({p.parent for p in sparse.rglob("cameras.bin")})
-        if model_dirs:
-            # Prefer the largest registered reconstruction when multiple models exist.
-            best_dir = max(
-                model_dirs,
-                key=lambda d: (d / "images.bin").stat().st_size
-                if (d / "images.bin").exists()
-                else 0,
-            )
-            sparse0.mkdir(parents=True, exist_ok=True)
-            if best_dir != sparse0:
-                for p in best_dir.glob("*.bin"):
-                    shutil.copy2(p, sparse0 / p.name)
-
-    required = [
-        sparse0 / "cameras.bin",
-        sparse0 / "images.bin",
-        sparse0 / "points3D.bin",
-    ]
-    missing = [str(p) for p in required if not p.exists()]
-    if missing:
+    model_dirs = sorted(
+        {
+            p.parent
+            for p in sparse.rglob("cameras.bin")
+            if (p.parent / "images.bin").is_file()
+            and (p.parent / "points3D.bin").is_file()
+        }
+    )
+    if not model_dirs:
         raise SfMError(
-            "COLMAP sparse/0 is incomplete. Missing:\n" + "\n".join(missing)
+            f"No complete COLMAP sparse reconstruction (cameras.bin, images.bin, points3D.bin) found under {sparse}."
         )
-    return sparse0
+
+    scored = [
+        (
+            d,
+            _read_num_reg_images_bin(d / "images.bin"),
+            (d / "images.bin").stat().st_size,
+        )
+        for d in model_dirs
+    ]
+    best_dir, best_count, _ = max(scored, key=lambda x: (x[1], x[2]))
+    summary = ", ".join(
+        f"{d.relative_to(sparse)} ({cnt} imgs)" for d, cnt, _ in scored
+    )
+    if total_images is not None:
+        log.info(
+            "COLMAP sub-models: %s -> selected '%s' (%d/%d frames registered)",
+            summary,
+            best_dir.relative_to(sparse),
+            best_count,
+            total_images,
+        )
+    else:
+        log.info(
+            "COLMAP sub-models: %s -> selected '%s' (%d frames registered)",
+            summary,
+            best_dir.relative_to(sparse),
+            best_count,
+        )
+
+    if best_count < 4:
+        total_str = f" out of {total_images}" if total_images is not None else ""
+        raise SfMError(
+            f"COLMAP only registered {best_count} frame(s){total_str} "
+            f"(sub-models: {summary}). Cannot stabilize trajectory with < 4 poses. "
+            "Common causes: near-stationary or pure-rotation video (insufficient parallax), "
+            "very high FPS with tiny inter-frame motion (try --stride 2 or 3), "
+            "or --sequential_overlap too small."
+        )
+    if total_images and best_count < 0.5 * total_images:
+        log.warning(
+            "COLMAP only registered %d/%d frames (%.1f%%). "
+            "Trajectory will cover only the registered subset.",
+            best_count,
+            total_images,
+            100.0 * best_count / total_images,
+        )
+    return best_dir, best_count
 
 
 def run_colmap_sfm(
@@ -239,6 +283,13 @@ def run_colmap_sfm(
             ]
         )
     elif backend == "colmap-global":
+        gm_help = _help_text([colmap_bin, "global_mapper", "-h"])
+        gm_gpu_opt: list[str] = []
+        gpu_val = "1" if use_gpu else "0"
+        if "GlobalMapper.gp_use_gpu" in gm_help:
+            gm_gpu_opt += ["--GlobalMapper.gp_use_gpu", gpu_val]
+        if "GlobalMapper.ba_ceres_use_gpu" in gm_help:
+            gm_gpu_opt += ["--GlobalMapper.ba_ceres_use_gpu", gpu_val]
         _run(
             [
                 colmap_bin,
@@ -249,10 +300,7 @@ def run_colmap_sfm(
                 str(image_dir),
                 "--output_path",
                 str(sparse),
-                "--GlobalMapper.gp_use_gpu",
-                "1" if use_gpu else "0",
-                "--GlobalMapper.ba_ceres_use_gpu",
-                "1" if use_gpu else "0",
+                *gm_gpu_opt,
             ]
         )
     else:
@@ -269,10 +317,11 @@ def run_colmap_sfm(
             ]
         )
 
-    sparse0 = _normalize_sparse_to_zero(sparse)
+    total_input_images = sum(1 for p in image_dir.iterdir() if p.is_file())
+    best_sparse, _ = _select_best_sparse_model(sparse, total_images=total_input_images)
 
     if convert_to_txt:
-        sparse_txt = sparse / "0_txt"
+        sparse_txt = sparse / "best_txt"
         shutil.rmtree(sparse_txt, ignore_errors=True)
         sparse_txt.mkdir(parents=True, exist_ok=True)
         _run(
@@ -280,7 +329,7 @@ def run_colmap_sfm(
                 colmap_bin,
                 "model_converter",
                 "--input_path",
-                str(sparse0),
+                str(best_sparse),
                 "--output_path",
                 str(sparse_txt),
                 "--output_type",
@@ -289,7 +338,7 @@ def run_colmap_sfm(
         )
 
     if not undistort:
-        return sparse0, image_dir
+        return best_sparse, image_dir
 
     _run(
         [
@@ -298,7 +347,7 @@ def run_colmap_sfm(
             "--image_path",
             str(image_dir),
             "--input_path",
-            str(sparse0),
+            str(best_sparse),
             "--output_path",
             str(dense),
             "--output_type",

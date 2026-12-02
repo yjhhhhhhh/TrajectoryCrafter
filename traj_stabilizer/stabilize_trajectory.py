@@ -209,6 +209,11 @@ def main() -> None:
         scene.height,
         "yes" if scene.sparse_obs is not None else "no",
     )
+    if len(scene.image_names) < 4:
+        raise SystemExit(
+            f"Error: COLMAP scene at {sparse_dir} only has {len(scene.image_names)} registered "
+            "frame(s); at least 4 frames are required for trajectory stabilization."
+        )
 
     # Step 3: Stabilize camera trajectory using StabiGS method.
     cfg = load_config(args.config)
