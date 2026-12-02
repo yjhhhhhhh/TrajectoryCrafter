@@ -31,7 +31,7 @@ class DepthCrafterDemo:
         )
 
         # for saving memory, we can offload the model to CPU, or even run the model sequentially to save more memory
-        if cpu_offload is not None:
+        if cpu_offload is not None and str(cpu_offload).lower() != "none":
             if cpu_offload == "sequential":
                 # This will slow, but save more memory
                 self.pipe.enable_sequential_cpu_offload()
@@ -60,6 +60,7 @@ class DepthCrafterDemo:
         overlap: int = 25,
         seed: int = 42,
         track_time: bool = True,
+        return_raw_disp: bool = False,
     ):
         set_seed(seed)
 
@@ -79,11 +80,11 @@ class DepthCrafterDemo:
         # convert the three-channel output to a single channel depth map
         res = res.sum(-1) / res.shape[-1]
         # normalize the depth map to [0, 1] across the whole video
-        depths = (res - res.min()) / (res.max() - res.min())
-        # visualize the depth map and save the results
-        # vis = vis_sequence_depth(res)
-        # save the depth map and visualization with the target FPS
-        depths = torch.from_numpy(depths).unsqueeze(1)  # 49 576 1024 ->
+        denom = max(float(res.max() - res.min()), 1e-8)
+        depths = (res - res.min()) / denom
+        depths = torch.from_numpy(depths.astype(np.float32)).unsqueeze(1)
+        if return_raw_disp:
+            return depths
         depths *= 3900  # compatible with da output
         depths[depths < 1e-5] = 1e-5
         depths = 10000.0 / depths

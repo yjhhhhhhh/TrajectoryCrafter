@@ -1,15 +1,28 @@
 import gc
+import json
 import os
+from pathlib import Path
 import torch
 from models.infer import DepthCrafterDemo
 import numpy as np
-import torch
 from transformers import T5EncoderModel
 from omegaconf import OmegaConf
 from PIL import Image
 from models.crosstransformer3d import CrossTransformer3DModel
 from models.autoencoder_magvit import AutoencoderKLCogVideoX
 from models.pipeline_trajectorycrafter import TrajCrafter_Pipeline
+from models.stabilize_utils import (
+    align_disparity_to_colmap,
+    build_hybrid_reference,
+    compute_chunk_windows,
+    cosine_blend_weights,
+    load_aligned_frames,
+    load_stabilized_pose_data,
+    mux_source_audio,
+    pad_chunk_to_cogvideo_length,
+    probe_video_fps,
+    scale_intrinsics,
+)
 from models.utils import *
 from diffusers import (
     AutoencoderKL,
@@ -26,6 +39,13 @@ from transformers import AutoProcessor, Blip2ForConditionalGeneration
 class TrajCrafter:
     def __init__(self, opts, gradio=False):
         self.funwarp = Warper(device=opts.device)
+        if getattr(opts, "mode", None) == "stabilize" and not gradio:
+            # Staged lazy loading in infer_stabilize keeps peak VRAM/RAM minimal on 24GB GPUs.
+            self.depth_estimater = None
+            self.caption_processor = None
+            self.captioner = None
+            self.pipeline = None
+            return
         # self.depth_estimater = VDADemo(pre_train_path=opts.pre_train_path_vda,device=opts.device)
         self.depth_estimater = DepthCrafterDemo(
             unet_path=opts.unet_path,
@@ -39,6 +59,8 @@ class TrajCrafter:
         ).to(opts.device)
         self.setup_diffusion(opts)
         if gradio:
+            if opts.sample_size is None:
+                opts.sample_size = [384, 672]
             self.opts = opts
 
     def infer_gradual(self, opts):
@@ -138,7 +160,9 @@ class TrajCrafter:
         if viz:
             tensor_left = frames[0].to(opts.device)
             tensor_right = sample[0].to(opts.device)
-            interval = torch.ones(3, 49, 384, 30).to(opts.device)
+            interval = torch.ones(
+                3, tensor_left.shape[1], tensor_left.shape[2], 30
+            ).to(opts.device)
             result = torch.cat((tensor_left, interval, tensor_right), dim=3)
             result_reverse = torch.flip(result, dims=[1])
             final_result = torch.cat((result, result_reverse[:, 1:, :, :]), dim=1)
@@ -262,9 +286,9 @@ class TrajCrafter:
                 opts.device
             )
             tensor_right = sample[0][:, opts.cut :, ...].to(opts.device)
-            interval = torch.ones(3, opts.video_length - opts.cut, 384, 30).to(
-                opts.device
-            )
+            interval = torch.ones(
+                3, tensor_left.shape[1], tensor_left.shape[2], 30
+            ).to(opts.device)
             result = torch.cat((tensor_left, interval, tensor_right), dim=3)
             result_reverse = torch.flip(result, dims=[1])
             final_result = torch.cat((result, result_reverse[:, 1:, :, :]), dim=1)
@@ -485,7 +509,9 @@ class TrajCrafter:
         if viz:
             tensor_left = frames[0].to(opts.device)
             tensor_right = sample[0].to(opts.device)
-            interval = torch.ones(3, 49, 384, 30).to(opts.device)
+            interval = torch.ones(
+                3, tensor_left.shape[1], tensor_left.shape[2], 30
+            ).to(opts.device)
             result = torch.cat((tensor_left, interval, tensor_right), dim=3)
             result_reverse = torch.flip(result, dims=[1])
             final_result = torch.cat((result, result_reverse[:, 1:, :, :]), dim=1)
@@ -630,10 +656,353 @@ class TrajCrafter:
             torch_dtype=opts.weight_dtype,
         )
 
+        if hasattr(self.pipeline.vae, "enable_slicing"):
+            self.pipeline.vae.enable_slicing()
+        if hasattr(self.pipeline.vae, "enable_tiling"):
+            self.pipeline.vae.enable_tiling()
+
         if opts.low_gpu_memory_mode:
             self.pipeline.enable_sequential_cpu_offload()
         else:
             self.pipeline.enable_model_cpu_offload()
+
+    def infer_stabilize(self, opts):
+        """Generate a complete stabilized video using external stabilized camera poses.
+
+        Supports:
+          - Full-length videos (>49 frames) via overlapping 49-frame sliding windows
+            with hybrid reference anchoring, smooth cosine blending, and chunk caching.
+          - Per-chunk (every 49-frame window) BLIP-2 captioning before diffusion so
+            captions adapt to scene transitions while keeping VRAM freed before diffusion.
+          - Automatic COLMAP missing-frame SE(3) interpolation & sparse depth alignment.
+          - Automatic portrait/landscape resolution preservation and optional source audio mux.
+        """
+        pose_data = load_stabilized_pose_data(
+            traj_pt=opts.traj_pt,
+            stable_traj_json=opts.stable_traj_json,
+            colmap_sparse=opts.colmap_sparse,
+            image_dir=opts.image_dir,
+            stab_type=opts.stab_type,
+            fill_missing_frames=not opts.no_fill_missing_frames,
+        )
+
+        total_avail = len(pose_data.image_names)
+        start = max(0, int(opts.start_frame))
+        end = (
+            total_avail
+            if opts.num_frames is None
+            else min(total_avail, start + int(opts.num_frames))
+        )
+        if end <= start:
+            raise ValueError(
+                f"Invalid frame range [{start}, {end}) for total frames {total_avail}."
+            )
+
+        names = pose_data.image_names[start:end]
+        n_frames = len(names)
+        orig_w, orig_h = pose_data.width, pose_data.height
+        is_portrait = orig_h > orig_w
+
+        proc_w = int(opts.proc_width or (576 if is_portrait else 1024))
+        proc_h = int(opts.proc_height or (1024 if is_portrait else 576))
+        if opts.sample_size is not None:
+            sample_h, sample_w = int(opts.sample_size[0]), int(opts.sample_size[1])
+        else:
+            sample_h, sample_w = (672, 384) if is_portrait else (384, 672)
+
+        # Resolve output FPS (auto-detect from source_video if not explicitly forced)
+        out_fps = float(opts.fps)
+        if opts.source_video is not None:
+            src_fps = probe_video_fps(opts.source_video)
+            if src_fps is not None:
+                out_fps = src_fps
+                print(f"==> Detected source video FPS: {out_fps:.3f}")
+
+        print(
+            f"==> [Stabilize] frames={n_frames} [{start}..{end - 1}] "
+            f"(filled_missing={len(pose_data.filled_missing_indices)}), "
+            f"stab_type={opts.stab_type}, proc={proc_w}x{proc_h}, sample={sample_w}x{sample_h}"
+        )
+
+        # 1. Load frames strictly aligned to COLMAP + stabilized trajectory order
+        frames_np = load_aligned_frames(pose_data.image_dir, names, proc_w, proc_h)
+        windows = compute_chunk_windows(
+            n_frames, chunk_len=49, overlap=int(opts.chunk_overlap)
+        )
+        print(f"==> [Stabilize] Sliding windows ({len(windows)} chunks): {windows}")
+
+        # 2. Generate per-chunk (every 49-frame window) captions via BLIP-2, then free VRAM immediately
+        chunk_prompts: list[str] = []
+        if opts.prompt is not None:
+            fixed_prompt = opts.prompt + opts.refine_prompt
+            chunk_prompts = [fixed_prompt for _ in windows]
+        elif not opts.render_only:
+            print("==> [Stabilize] Running BLIP-2 captioning per 49-frame chunk...")
+            self.caption_processor = AutoProcessor.from_pretrained(opts.blip_path)
+            self.captioner = Blip2ForConditionalGeneration.from_pretrained(
+                opts.blip_path, torch_dtype=torch.float16
+            ).to(opts.device)
+            for c_idx, (s, e) in enumerate(windows):
+                mid_idx = (s + e - 1) // 2
+                cap = self.get_caption(opts, frames_np[mid_idx])
+                chunk_prompts.append(cap)
+                print(f"    chunk {c_idx + 1}/{len(windows)} [{s}..{e - 1}] (mid={mid_idx}): {cap}")
+            del self.caption_processor
+            del self.captioner
+            self.caption_processor = None
+            self.captioner = None
+            gc.collect()
+            torch.cuda.empty_cache()
+
+        (Path(opts.save_dir) / "chunk_prompts.json").write_text(
+            json.dumps(
+                [
+                    {"chunk": i, "start": s, "end": e, "prompt": p}
+                    for i, ((s, e), p) in enumerate(zip(windows, chunk_prompts))
+                ],
+                indent=2,
+                ensure_ascii=False,
+            ),
+            encoding="utf-8",
+        )
+
+        # 3. Depth estimation via DepthCrafter (staged loading & immediate release)
+        depth_win = min(int(opts.window_size), 64) if opts.low_gpu_memory_mode else int(opts.window_size)
+        depth_ov = min(int(opts.overlap), max(4, depth_win // 4))
+        print(
+            f"==> [Stabilize] Running DepthCrafter on {n_frames} frames "
+            f"(window_size={depth_win}, overlap={depth_ov})..."
+        )
+        self.depth_estimater = DepthCrafterDemo(
+            unet_path=opts.unet_path,
+            pre_train_path=opts.pre_train_path,
+            cpu_offload=opts.cpu_offload,
+            device=opts.device,
+        )
+        raw_disp = self.depth_estimater.infer(
+            frames_np,
+            opts.near,
+            opts.far,
+            opts.depth_inference_steps,
+            opts.depth_guidance_scale,
+            window_size=depth_win,
+            overlap=depth_ov,
+            return_raw_disp=True,
+        ).cpu()
+        del self.depth_estimater
+        self.depth_estimater = None
+        gc.collect()
+        torch.cuda.empty_cache()
+
+        # 4. Align DepthCrafter disparity to COLMAP sparse 3D scale (6dof) or standard inversion (rotation_only)
+        sparse_slice = (
+            pose_data.sparse_obs[start:end] if pose_data.sparse_obs is not None else None
+        )
+        if opts.stab_type == "6dof":
+            depths_cpu, align_stats = align_disparity_to_colmap(
+                raw_disp,
+                sparse_slice,
+                orig_w=orig_w,
+                orig_h=orig_h,
+                min_depth=max(float(opts.near), 0.05),
+                max_depth=min(float(opts.far), 500.0),
+            )
+        else:
+            d = raw_disp.clone() * 3900.0
+            d[d < 1e-5] = 1e-5
+            depths_cpu = (10000.0 / d).clip(opts.near, opts.far)
+            align_stats = {"aligned": False, "mode": "rotation_only"}
+
+        (Path(opts.save_dir) / "depth_alignment.json").write_text(
+            json.dumps(align_stats, indent=2), encoding="utf-8"
+        )
+        del raw_disp
+
+        # 5. Forward point-cloud warping along stabilized camera trajectory (keep large arrays on CPU)
+        pose_s_cpu = pose_data.pose_s[start:end].float()
+        pose_t_cpu = pose_data.pose_t[start:end].float()
+        K_proc_cpu = torch.from_numpy(
+            scale_intrinsics(
+                pose_data.K_orig[start:end], orig_w, orig_h, proc_w, proc_h
+            )
+        )
+
+        warped_list: list[torch.Tensor] = []
+        mask_list: list[torch.Tensor] = []
+        for i in tqdm(range(n_frames), desc="Forward warping stabilized poses"):
+            f_i = (
+                torch.from_numpy(frames_np[i : i + 1])
+                .permute(0, 3, 1, 2)
+                .to(opts.device)
+                * 2.0
+                - 1.0
+            )
+            d_i = depths_cpu[i : i + 1].to(opts.device)
+            ps_i = pose_s_cpu[i : i + 1].to(opts.device)
+            pt_i = pose_t_cpu[i : i + 1].to(opts.device)
+            k_i = K_proc_cpu[i : i + 1].to(opts.device)
+            w_frame, w_mask, _, _ = self.funwarp.forward_warp(
+                f_i, None, d_i, ps_i, pt_i, k_i, None, opts.mask, twice=False
+            )
+            warped_list.append(w_frame.detach().cpu())
+            mask_list.append(w_mask.detach().cpu())
+
+        del depths_cpu, pose_s_cpu, pose_t_cpu, K_proc_cpu
+        gc.collect()
+        torch.cuda.empty_cache()
+
+        cond_video_cpu = (torch.cat(warped_list, dim=0) + 1.0) / 2.0  # [N, 3, H, W]
+        cond_masks_cpu = torch.cat(mask_list, dim=0)  # [N, 1, H, W], 1=valid, 0=hole
+        frames_cpu = torch.from_numpy(frames_np).permute(0, 3, 1, 2)  # [N, 3, H, W] in [0,1]
+        del warped_list, mask_list, frames_np
+
+        # Resize to diffusion resolution
+        frames_rs = F.interpolate(
+            frames_cpu, size=(sample_h, sample_w), mode="bilinear", align_corners=False
+        )
+        cond_rs = F.interpolate(
+            cond_video_cpu, size=(sample_h, sample_w), mode="bilinear", align_corners=False
+        )
+        mask_rs = F.interpolate(
+            cond_masks_cpu, size=(sample_h, sample_w), mode="nearest"
+        )
+        del frames_cpu, cond_video_cpu, cond_masks_cpu
+
+        save_video(
+            frames_rs.permute(0, 2, 3, 1),
+            os.path.join(opts.save_dir, "input.mp4"),
+            fps=out_fps,
+        )
+        save_video(
+            cond_rs.permute(0, 2, 3, 1),
+            os.path.join(opts.save_dir, "render.mp4"),
+            fps=out_fps,
+        )
+        save_video(
+            mask_rs.repeat(1, 3, 1, 1).permute(0, 2, 3, 1),
+            os.path.join(opts.save_dir, "mask.mp4"),
+            fps=out_fps,
+        )
+        hole_pct = float((1.0 - mask_rs).mean().item()) * 100.0
+        print(f"==> [Stabilize] Saved input/render/mask.mp4 (avg hole ratio = {hole_pct:.2f}%)")
+
+        if opts.render_only:
+            print("==> [Stabilize] --render_only enabled; stopping before diffusion.")
+            return
+
+        # 6. Load diffusion pipeline (only after BLIP-2 and DepthCrafter are completely freed)
+        print("==> [Stabilize] Loading TrajectoryCrafter diffusion pipeline...")
+        self.setup_diffusion(opts)
+
+        frames_01 = frames_rs.permute(1, 0, 2, 3).unsqueeze(0)  # [1, 3, N, H, W]
+        cond_all = cond_rs.permute(1, 0, 2, 3).unsqueeze(0)
+        mask_all = (1.0 - mask_rs.permute(1, 0, 2, 3).unsqueeze(0)) * 255.0
+
+        # 7. Sliding-window diffusion with per-chunk prompts, hybrid reference & checkpoint resume
+        chunk_dir = Path(opts.save_dir) / "chunks"
+        chunk_dir.mkdir(parents=True, exist_ok=True)
+        overlap = int(opts.chunk_overlap)
+
+        accum = torch.zeros((3, n_frames, sample_h, sample_w), dtype=torch.float32)
+        weight_sum = torch.zeros((1, n_frames, 1, 1), dtype=torch.float32)
+        prev_chunk_info: tuple[int, int, torch.Tensor] | None = None
+
+        for c_idx, (s, e) in enumerate(windows):
+            cache_file = chunk_dir / f"chunk_{c_idx:03d}_{s}_{e}.pt"
+            valid_len = e - s
+
+            if (not opts.no_resume) and cache_file.is_file():
+                gen_chunk = torch.load(cache_file, map_location="cpu", weights_only=True).float()
+                if gen_chunk.shape == (3, valid_len, sample_h, sample_w):
+                    print(
+                        f"==> [Stabilize] Resumed cached chunk {c_idx + 1}/{len(windows)} "
+                        f"[{s}..{e - 1}] from {cache_file.name}"
+                    )
+                else:
+                    gen_chunk = None
+            else:
+                gen_chunk = None
+
+            if gen_chunk is None:
+                print(
+                    f"==> [Stabilize] Running diffusion chunk {c_idx + 1}/{len(windows)}: "
+                    f"frames [{s}..{e - 1}] (len={valid_len})"
+                )
+                c_video = cond_all[:, :, s:e].clone()
+                c_mask = mask_all[:, :, s:e].clone()
+                prev_ov_slice: torch.Tensor | None = None
+
+                if prev_chunk_info is not None:
+                    prev_s, prev_e, prev_vid = prev_chunk_info
+                    ov_start = max(s, prev_s)
+                    ov_end = min(e, prev_e)
+                    if ov_end > ov_start:
+                        prev_ov_slice = prev_vid[
+                            :, ov_start - prev_s : ov_end - prev_s
+                        ].unsqueeze(0)
+                        c_video[:, :, ov_start - s : ov_end - s] = prev_ov_slice
+                        c_mask[:, :, ov_start - s : ov_end - s] = 0.0
+
+                c_ref = build_hybrid_reference(
+                    frames_01[:, :, s:e], prev_ov_slice, max_ref=10
+                )
+                c_video_pad, c_mask_pad, _ = pad_chunk_to_cogvideo_length(
+                    c_video, c_mask
+                )
+                gen_length = int(c_video_pad.shape[2])
+                generator = torch.Generator(device=opts.device).manual_seed(
+                    int(opts.seed) + c_idx
+                )
+
+                with torch.no_grad():
+                    sample = self.pipeline(
+                        chunk_prompts[c_idx],
+                        num_frames=gen_length,
+                        negative_prompt=opts.negative_prompt,
+                        height=sample_h,
+                        width=sample_w,
+                        generator=generator,
+                        guidance_scale=opts.diffusion_guidance_scale,
+                        num_inference_steps=opts.diffusion_inference_steps,
+                        video=c_video_pad,
+                        mask_video=c_mask_pad,
+                        reference=c_ref,
+                    ).videos
+
+                gen_chunk = sample[0][:, :valid_len].detach().cpu().float()
+                torch.save(gen_chunk.to(torch.float16), cache_file)
+                torch.cuda.empty_cache()
+
+            prev_chunk_info = (s, e, gen_chunk)
+            left_ov = (windows[c_idx - 1][1] - s) if c_idx > 0 else 0
+            right_ov = (e - windows[c_idx + 1][0]) if c_idx < len(windows) - 1 else 0
+            w_chunk = cosine_blend_weights(
+                valid_len=valid_len,
+                left_overlap=left_ov,
+                right_overlap=right_ov,
+            )
+            accum[:, s:e] += gen_chunk * w_chunk
+            weight_sum[:, s:e] += w_chunk
+
+        final_gen = (accum / weight_sum.clamp_min(1e-6)).clamp(0.0, 1.0)
+        gen_path = os.path.join(opts.save_dir, "gen.mp4")
+        save_video(final_gen.permute(1, 2, 3, 0), gen_path, fps=out_fps)
+
+        if opts.source_video is not None:
+            audio_out = os.path.join(opts.save_dir, "gen_with_audio.mp4")
+            if mux_source_audio(gen_path, opts.source_video, audio_out):
+                print(f"==> [Stabilize] Muxed original audio -> {audio_out}")
+
+        # Side-by-side comparison video (full length, original FPS)
+        left = frames_01[0].cpu().float()
+        interval = torch.ones((3, n_frames, sample_h, 24), dtype=torch.float32)
+        viz = torch.cat((left, interval, final_gen), dim=3)
+        save_video(
+            viz.permute(1, 2, 3, 0),
+            os.path.join(opts.save_dir, "viz.mp4"),
+            fps=out_fps,
+        )
+        print(f"==> [Stabilize] Completed! Output video saved to: {gen_path}")
 
     def run_gradio(self, input_video, stride, radius_scale, pose, steps, seed):
         frames = read_video_frames(

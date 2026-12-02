@@ -207,17 +207,18 @@ if [[ "${TRAJ_ONLY}" == "true" ]]; then
     exit 0
 fi
 
-# ---------- Step 2: Run TrajectoryCrafter with stabilized poses ----------
+# ---------- Step 2: Run native TrajectoryCrafter (--mode stabilize) ----------
 TC_CMD=(
-    "${PYTHON_BIN}" "${SCRIPT_DIR}/run_trajectorycrafter_stabilize.py"
+    "${PYTHON_BIN}" "${TC_ROOT}/inference.py"
+    --mode stabilize
     --traj_pt "${TRAJ_PT}"
-    --tc_root "${TC_ROOT}"
     --out_dir "${VIDEO_OUT_ROOT}"
     --exp_name "video_${STAB_TYPE}"
     --stab_type "${STAB_TYPE}"
     --start_frame "${START_FRAME}"
     --chunk_overlap "${CHUNK_OVERLAP}"
     --fps "${VIDEO_FPS}"
+    --mask
     --low_gpu_memory_mode "${LOW_VRAM}"
     --cpu_offload "${CPU_OFFLOAD}"
     --model_name "${CKPT_DIR}/CogVideoX-Fun-V1.1-5b-InP"
@@ -227,6 +228,9 @@ TC_CMD=(
     --blip_path "${CKPT_DIR}/blip2-opt-2.7b"
 )
 
+if [[ -n "${VIDEO_PATH}" ]]; then
+    TC_CMD+=(--source_video "${VIDEO_PATH}")
+fi
 if [[ -n "${IMAGE_DIR}" ]]; then
     TC_CMD+=(--image_dir "${IMAGE_DIR}")
 fi
@@ -237,7 +241,7 @@ if [[ "${RENDER_ONLY}" == "true" ]]; then
     TC_CMD+=(--render_only)
 fi
 
-echo "[Step 2/2] Running TrajectoryCrafter stabilization..."
+echo "[Step 2/2] Running native TrajectoryCrafter (--mode stabilize)..."
 CUDA_VISIBLE_DEVICES="${GPU_ID}" "${TC_CMD[@]}"
 
 echo "============================================================"

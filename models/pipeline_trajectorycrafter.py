@@ -885,7 +885,7 @@ class TrajCrafter_Pipeline(DiffusionPipeline):
         ref_latents = new_ref_video.repeat(
             batch_size // new_ref_video.shape[0], 1, 1, 1, 1
         )
-        ref_latents = ref_latents.to(device=self.device, dtype=self.dtype)
+        ref_latents = ref_latents.to(device=device, dtype=prompt_embeds.dtype)
         ref_latents = rearrange(ref_latents, "b c f h w -> b f c h w")
         ref_input = (
             torch.cat([ref_latents] * 2) if do_classifier_free_guidance else ref_latents
