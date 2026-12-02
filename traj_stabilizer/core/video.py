@@ -38,25 +38,42 @@ def extract_frames(
         vf: list[str] = []
         if fps is not None and fps > 0:
             vf = ["-vf", f"fps={fps}"]
-        cmd = [
-            "ffmpeg",
-            "-y",
-            "-i",
-            str(video_path),
-            *vf,
-            "-vsync",
-            "0",
-            str(out_dir / "%06d.png"),
+        base_cmd = ["ffmpeg", "-y", "-i", str(video_path), *vf]
+        out_pattern = str(out_dir / "%06d.png")
+
+        # FFmpeg 5.1+ replaced `-vsync 0` with `-fps_mode passthrough`, and FFmpeg 8+/9+ removed `-vsync`.
+        # Try `-fps_mode passthrough` first, falling back to `-vsync 0` for older FFmpeg (< 5.1).
+        attempts = [
+            [*base_cmd, "-fps_mode", "passthrough", out_pattern],
+            [*base_cmd, "-vsync", "0", out_pattern],
         ]
-        log.info("Running: %s", " ".join(cmd))
-        proc = subprocess.run(
-            cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True
-        )
-        if proc.returncode != 0:
-            raise RuntimeError(
-                f"ffmpeg failed ({proc.returncode}):\n{' '.join(cmd)}\n{proc.stdout}"
+        last_cmd = attempts[0]
+        last_proc: subprocess.CompletedProcess[str] | None = None
+        for idx_try, cmd in enumerate(attempts):
+            last_cmd = cmd
+            log.info("Running: %s", " ".join(cmd))
+            proc = subprocess.run(
+                cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True
             )
-        return sorted(out_dir.glob("*.png"))
+            last_proc = proc
+            if proc.returncode == 0:
+                saved_ff = sorted(out_dir.glob("*.png"))
+                if not saved_ff:
+                    raise RuntimeError(
+                        f"ffmpeg succeeded but extracted 0 frames from {video_path}"
+                    )
+                return saved_ff
+            if idx_try == 0 and "fps_mode" in (proc.stdout or ""):
+                log.warning(
+                    "ffmpeg does not support -fps_mode; retrying with legacy -vsync 0"
+                )
+                continue
+            break
+
+        assert last_proc is not None
+        raise RuntimeError(
+            f"ffmpeg failed ({last_proc.returncode}):\n{' '.join(last_cmd)}\n{last_proc.stdout}"
+        )
 
     import cv2
 

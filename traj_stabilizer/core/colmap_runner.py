@@ -1,11 +1,21 @@
 from __future__ import annotations
 
 import logging
+import os
 import shutil
 import subprocess
 from pathlib import Path
 
 log = logging.getLogger(__name__)
+
+
+def _resolve_executable(name: str) -> str | None:
+    bin_dir = os.environ.get("TRAJ_STAB_COLMAP_BIN_DIR")
+    if bin_dir:
+        candidate = Path(bin_dir) / name
+        if candidate.is_file() and os.access(candidate, os.X_OK):
+            return str(candidate)
+    return shutil.which(name)
 
 
 class SfMError(RuntimeError):
@@ -110,7 +120,8 @@ def run_colmap_sfm(
         When undistort=True, returns (workspace/dense/sparse, workspace/dense/images).
         When undistort=False, returns (workspace/sparse/0, image_dir).
     """
-    if shutil.which("colmap") is None:
+    colmap_bin = _resolve_executable("colmap")
+    if colmap_bin is None:
         raise SfMError(
             "COLMAP executable not found in PATH. Install via `conda install -c conda-forge colmap`."
         )
@@ -121,15 +132,16 @@ def run_colmap_sfm(
     if not image_dir.is_dir():
         raise SfMError(f"image_dir does not exist: {image_dir}")
 
+    glomap_bin = _resolve_executable("glomap")
     backend = sfm_backend.lower()
     if backend == "auto":
-        backend = "glomap" if shutil.which("glomap") is not None else "colmap"
+        backend = "glomap" if glomap_bin is not None else "colmap"
         log.info("Auto-selected SfM backend: %s", backend)
     if backend not in {"colmap", "glomap", "colmap-global"}:
         raise ValueError(
             f"sfm_backend must be 'auto', 'colmap', 'glomap', or 'colmap-global'; got {sfm_backend!r}"
         )
-    if backend == "glomap" and shutil.which("glomap") is None:
+    if backend == "glomap" and glomap_bin is None:
         raise SfMError("glomap executable not found in PATH.")
 
     matcher = matcher.lower()
@@ -154,18 +166,18 @@ def run_colmap_sfm(
     match_gpu_opt: list[str] = []
     if use_gpu:
         feature_gpu_opt = _first_supported_option(
-            ["colmap", "feature_extractor", "-h"],
+            [colmap_bin, "feature_extractor", "-h"],
             ["SiftExtraction.use_gpu", "FeatureExtraction.use_gpu"],
             "1",
         )
         match_gpu_opt = _first_supported_option(
-            ["colmap", f"{matcher}_matcher", "-h"],
+            [colmap_bin, f"{matcher}_matcher", "-h"],
             ["SiftMatching.use_gpu", "FeatureMatching.use_gpu"],
             "1",
         )
 
     feature_cmd = [
-        "colmap",
+        colmap_bin,
         "feature_extractor",
         "--database_path",
         str(db),
@@ -184,7 +196,7 @@ def run_colmap_sfm(
     if matcher == "sequential":
         _run(
             [
-                "colmap",
+                colmap_bin,
                 "sequential_matcher",
                 "--database_path",
                 str(db),
@@ -196,7 +208,7 @@ def run_colmap_sfm(
     else:
         _run(
             [
-                "colmap",
+                colmap_bin,
                 "exhaustive_matcher",
                 "--database_path",
                 str(db),
@@ -205,16 +217,17 @@ def run_colmap_sfm(
         )
 
     if backend == "glomap":
+        assert glomap_bin is not None
         glomap_gpu_opt: list[str] = []
         if use_gpu:
-            glomap_help = _help_text(["glomap", "mapper", "-h"])
+            glomap_help = _help_text([glomap_bin, "mapper", "-h"])
             if "GlobalPositioning.use_gpu" in glomap_help:
                 glomap_gpu_opt += ["--GlobalPositioning.use_gpu", "1"]
             if "BundleAdjustment.use_gpu" in glomap_help:
                 glomap_gpu_opt += ["--BundleAdjustment.use_gpu", "1"]
         _run(
             [
-                "glomap",
+                glomap_bin,
                 "mapper",
                 "--database_path",
                 str(db),
@@ -228,7 +241,7 @@ def run_colmap_sfm(
     elif backend == "colmap-global":
         _run(
             [
-                "colmap",
+                colmap_bin,
                 "global_mapper",
                 "--database_path",
                 str(db),
@@ -245,7 +258,7 @@ def run_colmap_sfm(
     else:
         _run(
             [
-                "colmap",
+                colmap_bin,
                 "mapper",
                 "--database_path",
                 str(db),
@@ -264,7 +277,7 @@ def run_colmap_sfm(
         sparse_txt.mkdir(parents=True, exist_ok=True)
         _run(
             [
-                "colmap",
+                colmap_bin,
                 "model_converter",
                 "--input_path",
                 str(sparse0),
@@ -280,7 +293,7 @@ def run_colmap_sfm(
 
     _run(
         [
-            "colmap",
+            colmap_bin,
             "image_undistorter",
             "--image_path",
             str(image_dir),

@@ -111,12 +111,20 @@ if [[ -z "${VIDEO_PATH}" && -z "${SPARSE_DIR}" ]]; then
     exit 1
 fi
 
-# ---------- Auto-discover isolated COLMAP / GLOMAP bin without touching trajcrafter env ----------
-if [[ -n "${COLMAP_BIN_DIR}" && -d "${COLMAP_BIN_DIR}" ]]; then
-    export PATH="${COLMAP_BIN_DIR}:${PATH}"
+# Pin the active Python interpreter (e.g. trajcrafter conda env) before discovering COLMAP.
+PYTHON_BIN="$(command -v python || command -v python3 || true)"
+if [[ -z "${PYTHON_BIN}" ]]; then
+    echo "[ERROR] No python executable found in PATH." >&2
+    exit 1
 fi
 
-if [[ -z "${SPARSE_DIR}" ]] && ! command -v colmap >/dev/null 2>&1; then
+# ---------- Auto-discover isolated COLMAP / GLOMAP bin without touching trajcrafter env ----------
+if [[ -n "${COLMAP_BIN_DIR}" && -d "${COLMAP_BIN_DIR}" ]]; then
+    export TRAJ_STAB_COLMAP_BIN_DIR="${COLMAP_BIN_DIR}"
+    export PATH="${PATH}:${COLMAP_BIN_DIR}"
+fi
+
+if [[ -z "${SPARSE_DIR}" && -z "${TRAJ_STAB_COLMAP_BIN_DIR:-}" ]] && ! command -v colmap >/dev/null 2>&1; then
     FOUND_COLMAP=""
     if [[ -d "${CONDA_ENV_SEARCH_ROOT}" ]]; then
         FOUND_COLMAP="$(find "${CONDA_ENV_SEARCH_ROOT}" -maxdepth 3 -path "*/bin/colmap" -type f 2>/dev/null | head -n 1 || true)"
@@ -132,7 +140,9 @@ if [[ -z "${SPARSE_DIR}" ]] && ! command -v colmap >/dev/null 2>&1; then
     if [[ -n "${FOUND_COLMAP}" ]]; then
         FOUND_DIR="$(dirname "${FOUND_COLMAP}")"
         echo "[INFO] Auto-detected isolated COLMAP at: ${FOUND_COLMAP}"
-        export PATH="${FOUND_DIR}:${PATH}"
+        export TRAJ_STAB_COLMAP_BIN_DIR="${FOUND_DIR}"
+        # Append (never prepend) so the isolated env's python/ffmpeg never shadows the active env.
+        export PATH="${PATH}:${FOUND_DIR}"
     else
         echo "[ERROR] 'colmap' not found in PATH or under ${CONDA_ENV_SEARCH_ROOT}." >&2
         echo "        Create an isolated env without touching trajcrafter:" >&2
@@ -159,6 +169,7 @@ mkdir -p "${TRAJ_OUT_DIR}"
 
 echo "============================================================"
 echo " Output Root : ${VIDEO_OUT_ROOT}"
+echo " Python      : ${PYTHON_BIN}"
 echo " Config      : ${CONFIG_PATH}"
 echo " Stab Type   : ${STAB_TYPE}"
 echo " GPU         : ${GPU_ID}"
@@ -166,7 +177,7 @@ echo "============================================================"
 
 # ---------- Step 1: Extract & stabilize camera trajectory ----------
 TRAJ_CMD=(
-    python "${SCRIPT_DIR}/stabilize_trajectory.py"
+    "${PYTHON_BIN}" "${SCRIPT_DIR}/stabilize_trajectory.py"
     --out_dir "${TRAJ_OUT_DIR}"
     --config "${CONFIG_PATH}"
     --sfm_backend "${SFM_BACKEND}"
@@ -183,7 +194,7 @@ else
 fi
 
 echo "[Step 1/2] Generating stabilized camera trajectory..."
-"${TRAJ_CMD[@]}"
+CUDA_VISIBLE_DEVICES="${GPU_ID}" "${TRAJ_CMD[@]}"
 
 TRAJ_PT="${TRAJ_OUT_DIR}/trajectorycrafter_poses.pt"
 if [[ ! -f "${TRAJ_PT}" ]]; then
@@ -198,7 +209,7 @@ fi
 
 # ---------- Step 2: Run TrajectoryCrafter with stabilized poses ----------
 TC_CMD=(
-    python "${SCRIPT_DIR}/run_trajectorycrafter_stabilize.py"
+    "${PYTHON_BIN}" "${SCRIPT_DIR}/run_trajectorycrafter_stabilize.py"
     --traj_pt "${TRAJ_PT}"
     --tc_root "${TC_ROOT}"
     --out_dir "${VIDEO_OUT_ROOT}"
