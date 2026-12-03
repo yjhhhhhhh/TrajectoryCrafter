@@ -205,10 +205,6 @@ else
     TRAJ_CMD+=(--video "${VIDEO_PATH}" --stride "${EXTRACT_STRIDE}")
 fi
 
-if [[ "${KEEP_INTERMEDIATE}" == "true" ]]; then
-    TRAJ_CMD+=(--keep_sfm_work)
-fi
-
 echo "[Step 1/2] Generating stabilized camera trajectory..."
 CUDA_VISIBLE_DEVICES="${GPU_ID}" "${TRAJ_CMD[@]}"
 
@@ -272,8 +268,8 @@ fi
 echo "[Step 2/2] Running native TrajectoryCrafter (--mode stabilize)..."
 CUDA_VISIBLE_DEVICES="${GPU_ID}" "${TC_CMD[@]}"
 
-# ---------- Auto-clean large temporary frame image folders & COLMAP workspace ----------
-if [[ "${KEEP_INTERMEDIATE}" != "true" && -z "${SPARSE_DIR}" ]]; then
+# ---------- Auto-clean temporary frame image folders & COLMAP workspace after final video ----------
+if [[ "${KEEP_INTERMEDIATE}" != "true" && "${RENDER_ONLY}" != "true" && -z "${SPARSE_DIR}" ]]; then
     SFM_WORK_DIR="${TRAJ_OUT_DIR}/sfm_work"
     if [[ -d "${SFM_WORK_DIR}" ]]; then
         echo "[Cleanup] Removing temporary frame images & COLMAP workspace: ${SFM_WORK_DIR}"
