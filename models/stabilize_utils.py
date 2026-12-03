@@ -557,6 +557,94 @@ def build_hybrid_reference(
     )
 
 
+def _smooth_1d_reflect(arr: np.ndarray, window: int) -> np.ndarray:
+    """Centered moving average along the last axis with reflect padding."""
+    window = int(window)
+    if window <= 1 or arr.shape[-1] <= 1:
+        return arr.copy()
+    if window % 2 == 0:
+        window += 1
+    pad = window // 2
+    padded = np.pad(arr, [(0, 0)] * (arr.ndim - 1) + [(pad, pad)], mode="reflect")
+    kernel = np.ones(window, dtype=np.float64) / float(window)
+    out = np.empty_like(arr, dtype=np.float64)
+    if arr.ndim == 1:
+        return np.convolve(padded, kernel, mode="valid")
+    for c in range(arr.shape[0]):
+        out[c] = np.convolve(padded[c], kernel, mode="valid")
+    return out
+
+
+def match_color_and_luminance(
+    gen_video: torch.Tensor,
+    ref_video: torch.Tensor,
+    valid_mask: torch.Tensor | None = None,
+    *,
+    ref_smooth_window: int = 7,
+    gain_clamp: tuple[float, float] = (0.75, 1.35),
+    eps: float = 1e-4,
+) -> torch.Tensor:
+    """Match per-frame RGB mean/std of generated video to valid reference pixels.
+
+    Args:
+        gen_video: [3, T, H, W] float tensor in [0, 1].
+        ref_video: [3, T, H, W] float tensor in [0, 1] (aligned cond_video or input).
+        valid_mask: Optional [1, T, H, W] float tensor (1=valid projected pixel, 0=hole).
+        ref_smooth_window: Temporal smoothing window on target reference stats so the
+            target exposure curve itself stays flicker-free.
+        gain_clamp: Safe clamp on per-channel contrast gain to avoid amplifying noise.
+
+    Returns:
+        Color-calibrated tensor [3, T, H, W] in [0, 1].
+    """
+    if gen_video.ndim != 4 or gen_video.shape[0] != 3:
+        raise ValueError(f"Expected gen_video [3,T,H,W], got {tuple(gen_video.shape)}")
+
+    device = gen_video.device
+    gen_np = gen_video.detach().cpu().numpy().astype(np.float64)
+    ref_np = ref_video.detach().cpu().numpy().astype(np.float64)
+    _, t_len, h, w = gen_np.shape
+
+    if valid_mask is not None:
+        m_np = (valid_mask[0].detach().cpu().numpy() > 0.5)  # [T, H, W]
+    else:
+        m_np = np.ones((t_len, h, w), dtype=bool)
+
+    min_pixels = max(16, int(0.01 * h * w))
+    mu_ref = np.zeros((3, t_len), dtype=np.float64)
+    sd_ref = np.zeros((3, t_len), dtype=np.float64)
+    mu_gen = np.zeros((3, t_len), dtype=np.float64)
+    sd_gen = np.zeros((3, t_len), dtype=np.float64)
+    valid_t = np.zeros(t_len, dtype=bool)
+
+    for t in range(t_len):
+        mt = m_np[t]
+        if int(mt.sum()) < min_pixels:
+            mt = np.ones((h, w), dtype=bool)
+        valid_t[t] = True
+        for c in range(3):
+            r_vals = ref_np[c, t][mt]
+            g_vals = gen_np[c, t][mt]
+            mu_ref[c, t] = float(r_vals.mean())
+            sd_ref[c, t] = float(r_vals.std())
+            mu_gen[c, t] = float(g_vals.mean())
+            sd_gen[c, t] = float(g_vals.std())
+
+    # Smooth only the target reference statistics across time; per-frame generated
+    # exposure spikes (such as chunk-tail brightening) are removed exactly.
+    target_mu = _smooth_1d_reflect(mu_ref, ref_smooth_window)
+    target_sd = _smooth_1d_reflect(sd_ref, ref_smooth_window)
+
+    lo_g, hi_g = float(gain_clamp[0]), float(gain_clamp[1])
+    gain = np.clip((target_sd + eps) / (sd_gen + eps), lo_g, hi_g)
+
+    out_np = (gen_np - mu_gen[:, :, None, None]) * gain[:, :, None, None] + target_mu[
+        :, :, None, None
+    ]
+    out_np = np.clip(out_np, 0.0, 1.0).astype(np.float32)
+    return torch.from_numpy(out_np).to(device=device, dtype=gen_video.dtype)
+
+
 def probe_video_fps(video_path: str | Path) -> float | None:
     """Read source video FPS via OpenCV (returns None on failure)."""
     if cv2 is None:

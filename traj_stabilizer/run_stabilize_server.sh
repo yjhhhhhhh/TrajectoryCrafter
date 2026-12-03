@@ -35,7 +35,7 @@ COLMAP_BIN_DIR=""
 
 # ---------- Default runtime parameters ----------
 GPU_ID="${CUDA_VISIBLE_DEVICES:-0}"
-CONFIG_PATH="${SCRIPT_DIR}/configs/pspline_auto_segments.yaml"
+CONFIG_PATH="${SCRIPT_DIR}/configs/pspline_global.yaml"
 STAB_TYPE="6dof"              # "6dof" or "rotation_only"
 SFM_BACKEND="auto"            # "auto", "colmap", "glomap", or "colmap-global"
 LOW_VRAM="True"               # "True" recommended for 24GB GPUs
@@ -45,6 +45,9 @@ NUM_FRAMES=""                 # empty = process all frames (uses 49-frame slidin
 CHUNK_OVERLAP="9"
 VIDEO_FPS="30"
 EXTRACT_STRIDE="1"
+GUIDANCE_SCALE=""             # empty = use stabilize default (3.0)
+PER_CHUNK_PROMPT="false"
+NO_COLOR_MATCH="false"
 
 VIDEO_PATH=""
 SPARSE_DIR=""
@@ -63,12 +66,15 @@ Options:
   --traj-only                 Stop after generating stabilized trajectory package
   --render-only               Run trajectory + DepthCrafter + point-cloud warp only (fast preview)
   --stab-type <mode>          6dof (default) or rotation_only
-  --config <yaml>             Trajectory config YAML (default: configs/pspline_auto_segments.yaml)
+  --config <yaml>             Trajectory config YAML (default: configs/pspline_global.yaml)
   --sfm-backend <backend>     auto | colmap | glomap | colmap-global (default: auto)
   --start-frame <int>         Start frame index for TrajectoryCrafter (default: 0)
   --num-frames <int>          Number of frames to process (default: all frames)
   --stride <int>              Frame extraction stride from video (default: 1)
   --fps <int>                 Output video FPS (default: 30)
+  --cfg <float>               Override diffusion guidance scale (default: 3.0 in stabilize mode)
+  --per-chunk-prompt          Generate a separate BLIP-2 prompt for every 49-frame chunk
+  --no-color-match            Disable luminance/color flicker calibration
   --gpu <id>                  CUDA_VISIBLE_DEVICES id (default: 0)
   --out-name <name>           Custom experiment folder name under ${RESULT_ROOT}
   --colmap-bin <dir>          Directory containing colmap binary
@@ -78,23 +84,26 @@ EOF
 
 while [[ $# -gt 0 ]]; do
     case "$1" in
-        --video)          VIDEO_PATH="$2"; shift 2 ;;
-        --sparse)         SPARSE_DIR="$2"; shift 2 ;;
-        --image-dir)      IMAGE_DIR="$2"; shift 2 ;;
-        --traj-only)      TRAJ_ONLY="true"; shift ;;
-        --render-only)    RENDER_ONLY="true"; shift ;;
-        --stab-type)      STAB_TYPE="$2"; shift 2 ;;
-        --config)         CONFIG_PATH="$2"; shift 2 ;;
-        --sfm-backend)    SFM_BACKEND="$2"; shift 2 ;;
-        --start-frame)    START_FRAME="$2"; shift 2 ;;
-        --num-frames)     NUM_FRAMES="$2"; shift 2 ;;
-        --stride)         EXTRACT_STRIDE="$2"; shift 2 ;;
-        --fps)            VIDEO_FPS="$2"; shift 2 ;;
-        --gpu)            GPU_ID="$2"; shift 2 ;;
-        --out-name)       OUT_NAME="$2"; shift 2 ;;
-        --colmap-bin)     COLMAP_BIN_DIR="$2"; shift 2 ;;
-        -h|--help)        usage; exit 0 ;;
-        -*)               echo "Unknown option: $1" >&2; usage; exit 1 ;;
+        --video)            VIDEO_PATH="$2"; shift 2 ;;
+        --sparse)           SPARSE_DIR="$2"; shift 2 ;;
+        --image-dir)        IMAGE_DIR="$2"; shift 2 ;;
+        --traj-only)        TRAJ_ONLY="true"; shift ;;
+        --render-only)      RENDER_ONLY="true"; shift ;;
+        --stab-type)        STAB_TYPE="$2"; shift 2 ;;
+        --config)           CONFIG_PATH="$2"; shift 2 ;;
+        --sfm-backend)      SFM_BACKEND="$2"; shift 2 ;;
+        --start-frame)      START_FRAME="$2"; shift 2 ;;
+        --num-frames)       NUM_FRAMES="$2"; shift 2 ;;
+        --stride)           EXTRACT_STRIDE="$2"; shift 2 ;;
+        --fps)              VIDEO_FPS="$2"; shift 2 ;;
+        --cfg)              GUIDANCE_SCALE="$2"; shift 2 ;;
+        --per-chunk-prompt) PER_CHUNK_PROMPT="true"; shift ;;
+        --no-color-match)   NO_COLOR_MATCH="true"; shift ;;
+        --gpu)              GPU_ID="$2"; shift 2 ;;
+        --out-name)         OUT_NAME="$2"; shift 2 ;;
+        --colmap-bin)       COLMAP_BIN_DIR="$2"; shift 2 ;;
+        -h|--help)          usage; exit 0 ;;
+        -*)                 echo "Unknown option: $1" >&2; usage; exit 1 ;;
         *)
             if [[ -z "${VIDEO_PATH}" ]]; then
                 VIDEO_PATH="$1"
@@ -236,6 +245,15 @@ if [[ -n "${IMAGE_DIR}" ]]; then
 fi
 if [[ -n "${NUM_FRAMES}" ]]; then
     TC_CMD+=(--num_frames "${NUM_FRAMES}")
+fi
+if [[ -n "${GUIDANCE_SCALE}" ]]; then
+    TC_CMD+=(--diffusion_guidance_scale "${GUIDANCE_SCALE}")
+fi
+if [[ "${PER_CHUNK_PROMPT}" == "true" ]]; then
+    TC_CMD+=(--per_chunk_prompt)
+fi
+if [[ "${NO_COLOR_MATCH}" == "true" ]]; then
+    TC_CMD+=(--no_color_match)
 fi
 if [[ "${RENDER_ONLY}" == "true" ]]; then
     TC_CMD+=(--render_only)

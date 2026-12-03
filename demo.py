@@ -18,6 +18,7 @@ from models.stabilize_utils import (
     cosine_blend_weights,
     load_aligned_frames,
     load_stabilized_pose_data,
+    match_color_and_luminance,
     mux_source_audio,
     pad_chunk_to_cogvideo_length,
     probe_video_fps,
@@ -61,6 +62,10 @@ class TrajCrafter:
         if gradio:
             if opts.sample_size is None:
                 opts.sample_size = [384, 672]
+            if opts.diffusion_guidance_scale is None:
+                opts.diffusion_guidance_scale = 6.0
+            if opts.refine_prompt is None:
+                opts.refine_prompt = ". The video is of high quality, and the view is very clear. High quality, masterpiece, best quality, highres, ultra-detailed, fantastic."
             self.opts = opts
 
     def infer_gradual(self, opts):
@@ -731,22 +736,33 @@ class TrajCrafter:
         )
         print(f"==> [Stabilize] Sliding windows ({len(windows)} chunks): {windows}")
 
-        # 2. Generate per-chunk (every 49-frame window) captions via BLIP-2, then free VRAM immediately
+        # 2. Generate captions via BLIP-2 (single global prompt by default for consistent
+        # exposure across chunks; optional --per_chunk_prompt for multi-scene long videos)
         chunk_prompts: list[str] = []
         if opts.prompt is not None:
             fixed_prompt = opts.prompt + opts.refine_prompt
             chunk_prompts = [fixed_prompt for _ in windows]
         elif not opts.render_only:
-            print("==> [Stabilize] Running BLIP-2 captioning per 49-frame chunk...")
             self.caption_processor = AutoProcessor.from_pretrained(opts.blip_path)
             self.captioner = Blip2ForConditionalGeneration.from_pretrained(
                 opts.blip_path, torch_dtype=torch.float16
             ).to(opts.device)
-            for c_idx, (s, e) in enumerate(windows):
-                mid_idx = (s + e - 1) // 2
-                cap = self.get_caption(opts, frames_np[mid_idx])
-                chunk_prompts.append(cap)
-                print(f"    chunk {c_idx + 1}/{len(windows)} [{s}..{e - 1}] (mid={mid_idx}): {cap}")
+            if getattr(opts, "per_chunk_prompt", False):
+                print("==> [Stabilize] Running BLIP-2 captioning per 49-frame chunk...")
+                for c_idx, (s, e) in enumerate(windows):
+                    mid_idx = (s + e - 1) // 2
+                    cap = self.get_caption(opts, frames_np[mid_idx])
+                    chunk_prompts.append(cap)
+                    print(
+                        f"    chunk {c_idx + 1}/{len(windows)} [{s}..{e - 1}] (mid={mid_idx}): {cap}"
+                    )
+            else:
+                mid_global = n_frames // 2
+                cap = self.get_caption(opts, frames_np[mid_global])
+                chunk_prompts = [cap for _ in windows]
+                print(
+                    f"==> [Stabilize] Using single global BLIP-2 prompt (frame {mid_global}): {cap}"
+                )
             del self.caption_processor
             del self.captioner
             self.caption_processor = None
@@ -896,12 +912,13 @@ class TrajCrafter:
 
         frames_01 = frames_rs.permute(1, 0, 2, 3).unsqueeze(0)  # [1, 3, N, H, W]
         cond_all = cond_rs.permute(1, 0, 2, 3).unsqueeze(0)
-        mask_all = (1.0 - mask_rs.permute(1, 0, 2, 3).unsqueeze(0)) * 255.0
+        valid_mask_all = mask_rs.permute(1, 0, 2, 3).unsqueeze(0)  # [1, 1, N, H, W], 1=valid
+        mask_all = (1.0 - valid_mask_all) * 255.0
+        do_color_match = not getattr(opts, "no_color_match", False)
 
-        # 7. Sliding-window diffusion with per-chunk prompts, hybrid reference & checkpoint resume
+        # 7. Sliding-window diffusion with color calibration, hybrid reference & resume cache
         chunk_dir = Path(opts.save_dir) / "chunks"
         chunk_dir.mkdir(parents=True, exist_ok=True)
-        overlap = int(opts.chunk_overlap)
 
         accum = torch.zeros((3, n_frames, sample_h, sample_w), dtype=torch.float32)
         weight_sum = torch.zeros((1, n_frames, 1, 1), dtype=torch.float32)
@@ -926,7 +943,7 @@ class TrajCrafter:
             if gen_chunk is None:
                 print(
                     f"==> [Stabilize] Running diffusion chunk {c_idx + 1}/{len(windows)}: "
-                    f"frames [{s}..{e - 1}] (len={valid_len})"
+                    f"frames [{s}..{e - 1}] (len={valid_len}, cfg={opts.diffusion_guidance_scale})"
                 )
                 c_video = cond_all[:, :, s:e].clone()
                 c_mask = mask_all[:, :, s:e].clone()
@@ -970,6 +987,13 @@ class TrajCrafter:
                     ).videos
 
                 gen_chunk = sample[0][:, :valid_len].detach().cpu().float()
+                if do_color_match:
+                    gen_chunk = match_color_and_luminance(
+                        gen_chunk,
+                        cond_all[0, :, s:e],
+                        valid_mask_all[0, :, s:e],
+                        ref_smooth_window=7,
+                    )
                 torch.save(gen_chunk.to(torch.float16), cache_file)
                 torch.cuda.empty_cache()
 
@@ -985,6 +1009,13 @@ class TrajCrafter:
             weight_sum[:, s:e] += w_chunk
 
         final_gen = (accum / weight_sum.clamp_min(1e-6)).clamp(0.0, 1.0)
+        if do_color_match:
+            final_gen = match_color_and_luminance(
+                final_gen,
+                cond_all[0],
+                valid_mask_all[0],
+                ref_smooth_window=9,
+            )
         gen_path = os.path.join(opts.save_dir, "gen.mp4")
         save_video(final_gen.permute(1, 2, 3, 0), gen_path, fps=out_fps)
 

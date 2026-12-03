@@ -118,8 +118,8 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument(
         "--config",
         type=str,
-        default=str(_THIS_DIR / "configs" / "pspline_auto_segments.yaml"),
-        help="YAML config file for trajectory stabilization.",
+        default=str(_THIS_DIR / "configs" / "pspline_global.yaml"),
+        help="YAML config file for trajectory stabilization (default: pspline_global.yaml).",
     )
     p.add_argument(
         "--method",

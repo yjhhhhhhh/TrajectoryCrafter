@@ -119,8 +119,8 @@ def get_parser():
     parser.add_argument(
         '--diffusion_guidance_scale',
         type=float,
-        default=6.0,
-        help='Guidance scale for inference',
+        default=None,
+        help='Guidance scale for inference (defaults to 3.0 in stabilize mode, 6.0 otherwise)',
     )
     parser.add_argument(
         '--diffusion_inference_steps',
@@ -140,8 +140,8 @@ def get_parser():
     parser.add_argument(
         '--refine_prompt',
         type=str,
-        default=". The video is of high quality, and the view is very clear. High quality, masterpiece, best quality, highres, ultra-detailed, fantastic.",
-        help='Prompt for video generation',
+        default=None,
+        help='Prompt suffix (defaults to empty in stabilize mode to avoid brightening dark footage)',
     )
     parser.add_argument('--blip_path', type=str, default="Salesforce/blip2-opt-2.7b")
 
@@ -269,6 +269,18 @@ def get_parser():
         default=False,
         help='Recompute all chunks instead of resuming from saved chunks/chunk_*.pt cache',
     )
+    parser.add_argument(
+        '--per_chunk_prompt',
+        action='store_true',
+        default=False,
+        help='Re-run BLIP-2 captioning independently on every 49-frame chunk (default: single global prompt for consistent exposure)',
+    )
+    parser.add_argument(
+        '--no_color_match',
+        action='store_true',
+        default=False,
+        help='Disable per-frame luminance/color calibration against valid projected pixels',
+    )
 
     return parser
 
@@ -277,6 +289,14 @@ if __name__ == "__main__":
     parser = get_parser()  # infer config.py
     opts = parser.parse_args()
     opts.weight_dtype = torch.bfloat16
+    if opts.diffusion_guidance_scale is None:
+        opts.diffusion_guidance_scale = 3.0 if opts.mode == 'stabilize' else 6.0
+    if opts.refine_prompt is None:
+        opts.refine_prompt = (
+            ""
+            if opts.mode == 'stabilize'
+            else ". The video is of high quality, and the view is very clear. High quality, masterpiece, best quality, highres, ultra-detailed, fantastic."
+        )
     if opts.mode != 'stabilize' and opts.sample_size is None:
         opts.sample_size = [384, 672]
     if opts.exp_name is None:
