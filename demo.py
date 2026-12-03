@@ -1,6 +1,7 @@
 import gc
 import json
 import os
+import shutil
 from pathlib import Path
 import torch
 from models.infer import DepthCrafterDemo
@@ -1033,6 +1034,12 @@ class TrajCrafter:
             os.path.join(opts.save_dir, "viz.mp4"),
             fps=out_fps,
         )
+
+        # Clean up large temporary chunk tensor caches after final video is safely written
+        if not getattr(opts, "keep_chunks", False) and chunk_dir.is_dir():
+            shutil.rmtree(chunk_dir, ignore_errors=True)
+            print(f"==> [Stabilize] Cleaned temporary chunk cache: {chunk_dir}")
+
         print(f"==> [Stabilize] Completed! Output video saved to: {gen_path}")
 
     def run_gradio(self, input_video, stride, radius_scale, pose, steps, seed):

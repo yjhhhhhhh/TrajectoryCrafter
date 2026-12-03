@@ -48,6 +48,7 @@ EXTRACT_STRIDE="1"
 GUIDANCE_SCALE=""             # empty = use stabilize default (3.0)
 PER_CHUNK_PROMPT="false"
 NO_COLOR_MATCH="false"
+KEEP_INTERMEDIATE="false"     # false = auto-delete extracted/undistorted frame images & sfm_work after finish
 
 VIDEO_PATH=""
 SPARSE_DIR=""
@@ -75,6 +76,7 @@ Options:
   --cfg <float>               Override diffusion guidance scale (default: 3.0 in stabilize mode)
   --per-chunk-prompt          Generate a separate BLIP-2 prompt for every 49-frame chunk
   --no-color-match            Disable luminance/color flicker calibration
+  --keep-intermediate         Keep temporary extracted/undistorted frame images, sfm_work, and chunk caches
   --gpu <id>                  CUDA_VISIBLE_DEVICES id (default: 0)
   --out-name <name>           Custom experiment folder name under ${RESULT_ROOT}
   --colmap-bin <dir>          Directory containing colmap binary
@@ -99,6 +101,7 @@ while [[ $# -gt 0 ]]; do
         --cfg)              GUIDANCE_SCALE="$2"; shift 2 ;;
         --per-chunk-prompt) PER_CHUNK_PROMPT="true"; shift ;;
         --no-color-match)   NO_COLOR_MATCH="true"; shift ;;
+        --keep-intermediate) KEEP_INTERMEDIATE="true"; shift ;;
         --gpu)              GPU_ID="$2"; shift 2 ;;
         --out-name)         OUT_NAME="$2"; shift 2 ;;
         --colmap-bin)       COLMAP_BIN_DIR="$2"; shift 2 ;;
@@ -202,6 +205,10 @@ else
     TRAJ_CMD+=(--video "${VIDEO_PATH}" --stride "${EXTRACT_STRIDE}")
 fi
 
+if [[ "${KEEP_INTERMEDIATE}" == "true" ]]; then
+    TRAJ_CMD+=(--keep_sfm_work)
+fi
+
 echo "[Step 1/2] Generating stabilized camera trajectory..."
 CUDA_VISIBLE_DEVICES="${GPU_ID}" "${TRAJ_CMD[@]}"
 
@@ -255,12 +262,24 @@ fi
 if [[ "${NO_COLOR_MATCH}" == "true" ]]; then
     TC_CMD+=(--no_color_match)
 fi
+if [[ "${KEEP_INTERMEDIATE}" == "true" ]]; then
+    TC_CMD+=(--keep_chunks)
+fi
 if [[ "${RENDER_ONLY}" == "true" ]]; then
     TC_CMD+=(--render_only)
 fi
 
 echo "[Step 2/2] Running native TrajectoryCrafter (--mode stabilize)..."
 CUDA_VISIBLE_DEVICES="${GPU_ID}" "${TC_CMD[@]}"
+
+# ---------- Auto-clean large temporary frame image folders & COLMAP workspace ----------
+if [[ "${KEEP_INTERMEDIATE}" != "true" && -z "${SPARSE_DIR}" ]]; then
+    SFM_WORK_DIR="${TRAJ_OUT_DIR}/sfm_work"
+    if [[ -d "${SFM_WORK_DIR}" ]]; then
+        echo "[Cleanup] Removing temporary frame images & COLMAP workspace: ${SFM_WORK_DIR}"
+        rm -rf "${SFM_WORK_DIR}"
+    fi
+fi
 
 echo "============================================================"
 echo "[ALL DONE]"

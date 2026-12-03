@@ -281,6 +281,12 @@ def get_parser():
         default=False,
         help='Disable per-frame luminance/color calibration against valid projected pixels',
     )
+    parser.add_argument(
+        '--keep_chunks',
+        action='store_true',
+        default=False,
+        help='Keep intermediate chunks/chunk_*.pt cache files after completion (deleted by default to save disk)',
+    )
 
     return parser
 

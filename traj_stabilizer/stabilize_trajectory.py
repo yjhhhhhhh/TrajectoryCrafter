@@ -24,6 +24,7 @@ from __future__ import annotations
 
 import argparse
 import logging
+import shutil
 import sys
 from pathlib import Path
 
@@ -149,6 +150,11 @@ def build_parser() -> argparse.ArgumentParser:
         help="Target height for scaled intrinsics K in trajectorycrafter_poses.pt (auto: 576 landscape / 1024 portrait).",
     )
     p.add_argument("--no_plots", action="store_true", help="Disable matplotlib diagnostic plots.")
+    p.add_argument(
+        "--keep_sfm_work",
+        action="store_true",
+        help="Keep duplicate extracted frames and COLMAP database.db (cleaned by default to save disk).",
+    )
     return p
 
 
@@ -199,6 +205,24 @@ def main() -> None:
             undistort=not args.no_undistort,
         )
         log.info("COLMAP finished: sparse=%s, images=%s", sparse_dir, final_image_dir)
+
+        # Immediately remove redundant intermediate files (COLMAP database.db, stereo dir,
+        # and raw pre-undistort frames when undistorted frames were generated) to cut peak disk usage.
+        if not args.keep_sfm_work:
+            colmap_db_dir = work_dir / "colmap" / "colmap_work"
+            if colmap_db_dir.is_dir():
+                shutil.rmtree(colmap_db_dir, ignore_errors=True)
+            stereo_dir = work_dir / "colmap" / "dense" / "stereo"
+            if stereo_dir.is_dir():
+                shutil.rmtree(stereo_dir, ignore_errors=True)
+            if (
+                args.video is not None
+                and final_image_dir is not None
+                and final_image_dir.resolve() != (work_dir / "images").resolve()
+                and (work_dir / "images").is_dir()
+            ):
+                shutil.rmtree(work_dir / "images", ignore_errors=True)
+            log.info("Cleaned redundant COLMAP intermediate files to save disk space.")
 
     # Step 2: Load COLMAP camera trajectory, intrinsics, and sparse 3D observations.
     scene = read_colmap_scene(sparse_dir, load_points3d=True)
