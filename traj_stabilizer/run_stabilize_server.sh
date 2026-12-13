@@ -49,6 +49,9 @@ GUIDANCE_SCALE=""             # empty = use stabilize default (3.0)
 PER_CHUNK_PROMPT="false"
 NO_COLOR_MATCH="false"
 KEEP_INTERMEDIATE="false"     # false = auto-delete extracted/undistorted frame images & sfm_work after finish
+BLEND_DILATE="4"
+BLEND_FEATHER="8"
+NO_BLEND="false"
 
 VIDEO_PATH=""
 SPARSE_DIR=""
@@ -76,6 +79,9 @@ Options:
   --cfg <float>               Override diffusion guidance scale (default: 3.0 in stabilize mode)
   --per-chunk-prompt          Generate a separate BLIP-2 prompt for every 49-frame chunk
   --no-color-match            Disable luminance/color flicker calibration
+  --blend-dilate <px>         Hole dilation px for high-res gen_blended.mp4 (default: 4)
+  --blend-feather <px>        Outward feather radius px for gen_blended.mp4 (default: 8)
+  --no-blend                  Skip generating high-res mask-feathered gen_blended.mp4
   --keep-intermediate         Keep temporary extracted/undistorted frame images, sfm_work, and chunk caches
   --gpu <id>                  CUDA_VISIBLE_DEVICES id (default: 0)
   --out-name <name>           Custom experiment folder name under ${RESULT_ROOT}
@@ -101,6 +107,9 @@ while [[ $# -gt 0 ]]; do
         --cfg)              GUIDANCE_SCALE="$2"; shift 2 ;;
         --per-chunk-prompt) PER_CHUNK_PROMPT="true"; shift ;;
         --no-color-match)   NO_COLOR_MATCH="true"; shift ;;
+        --blend-dilate)     BLEND_DILATE="$2"; shift 2 ;;
+        --blend-feather)    BLEND_FEATHER="$2"; shift 2 ;;
+        --no-blend)         NO_BLEND="true"; shift ;;
         --keep-intermediate) KEEP_INTERMEDIATE="true"; shift ;;
         --gpu)              GPU_ID="$2"; shift 2 ;;
         --out-name)         OUT_NAME="$2"; shift 2 ;;
@@ -258,6 +267,10 @@ fi
 if [[ "${NO_COLOR_MATCH}" == "true" ]]; then
     TC_CMD+=(--no_color_match)
 fi
+TC_CMD+=(--blend_dilate_px "${BLEND_DILATE}" --blend_feather_px "${BLEND_FEATHER}")
+if [[ "${NO_BLEND}" == "true" ]]; then
+    TC_CMD+=(--no_blend)
+fi
 if [[ "${KEEP_INTERMEDIATE}" == "true" ]]; then
     TC_CMD+=(--keep_chunks)
 fi
@@ -279,6 +292,8 @@ fi
 
 echo "============================================================"
 echo "[ALL DONE]"
-echo "  Trajectory : ${TRAJ_OUT_DIR}"
-echo "  Videos     : ${VIDEO_OUT_ROOT}/video_${STAB_TYPE}"
+echo "  Trajectory    : ${TRAJ_OUT_DIR}"
+echo "  Blended (HD)  : ${VIDEO_OUT_ROOT}/video_${STAB_TYPE}/gen_blended.mp4"
+echo "  Diffusion     : ${VIDEO_OUT_ROOT}/video_${STAB_TYPE}/gen.mp4"
+echo "  Compare (HD)  : ${VIDEO_OUT_ROOT}/video_${STAB_TYPE}/viz_blended.mp4"
 echo "============================================================"

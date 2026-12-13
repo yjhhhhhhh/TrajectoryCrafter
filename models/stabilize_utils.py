@@ -645,6 +645,138 @@ def match_color_and_luminance(
     return torch.from_numpy(out_np).to(device=device, dtype=gen_video.dtype)
 
 
+def _make_gaussian_kernel_1d(radius: int, dtype: torch.dtype, device: torch.device) -> torch.Tensor:
+    radius = max(1, int(radius))
+    sigma = max(float(radius) / 2.2, 1.0)
+    coords = torch.arange(-radius, radius + 1, dtype=dtype, device=device)
+    k = torch.exp(-0.5 * (coords / sigma).square())
+    return k / k.sum().clamp_min(1e-8)
+
+
+def _feather_hole_mask_batch(
+    valid_mask_b: torch.Tensor,
+    dilate_px: int,
+    feather_px: int,
+) -> torch.Tensor:
+    """Build outward-feathered hole blend weight [B, 1, H, W] in [0, 1].
+
+    - Raw hole pixels (valid_mask == 0) and their `dilate_px` safety margin receive
+      weight == 1.0 (100% diffusion inpainting, zero dark hole bleeding).
+    - Outside the dilated core, weight smoothly decays from 1.0 -> 0.0 over `feather_px`
+      pixels into valid projected pixels.
+    """
+    import torch.nn.functional as F
+
+    hole = (1.0 - valid_mask_b).clamp(0.0, 1.0)
+    if float(hole.max().item()) < 1e-6:
+        return torch.zeros_like(hole)
+
+    if dilate_px > 0:
+        d = int(dilate_px)
+        hole_core = F.max_pool2d(hole, kernel_size=2 * d + 1, stride=1, padding=d)
+    else:
+        hole_core = hole
+
+    if feather_px <= 0:
+        return hole_core
+
+    # Expand by half feather radius before Gaussian blur so transition starts at hole_core edge
+    f_rad = int(feather_px)
+    half_f = max(1, f_rad // 2)
+    expanded = F.max_pool2d(
+        hole_core, kernel_size=2 * half_f + 1, stride=1, padding=half_f
+    )
+
+    k1d = _make_gaussian_kernel_1d(f_rad, dtype=hole.dtype, device=hole.device)
+    kx = k1d.view(1, 1, 1, -1)
+    ky = k1d.view(1, 1, -1, 1)
+
+    blurred = F.pad(expanded, (f_rad, f_rad, 0, 0), mode="replicate")
+    blurred = F.conv2d(blurred, kx)
+    blurred = F.pad(blurred, (0, 0, f_rad, f_rad), mode="replicate")
+    blurred = F.conv2d(blurred, ky)
+
+    return torch.maximum(blurred, hole_core).clamp(0.0, 1.0)
+
+
+def blend_warped_with_diffusion(
+    warped_highres: torch.Tensor,
+    valid_mask_highres: torch.Tensor,
+    diff_video: torch.Tensor,
+    *,
+    dilate_px: int = 4,
+    feather_px: int = 8,
+    match_color: bool = True,
+    batch_size: int = 16,
+) -> torch.Tensor:
+    """Composite diffusion-inpainted holes onto high-resolution warped frames.
+
+    Keeps sharp original projected pixels wherever `valid_mask_highres == 1` (preventing
+    diffusion blur, face/text distortion, and chunk-boundary jumps) while smoothly
+    pasting color-matched diffusion content into hole/border regions.
+
+    Args:
+        warped_highres: [3, T, H_hi, W_hi] float tensor in [0, 1].
+        valid_mask_highres: [1, T, H_hi, W_hi] float tensor (1=valid, 0=hole).
+        diff_video: [3, T, H_lo, W_lo] float tensor in [0, 1].
+        dilate_px: Safety dilation around holes to cover point-cloud edge jaggedness.
+        feather_px: Outward Gaussian feather radius for seamless blending.
+        match_color: Align diffusion RGB mean/std to high-res valid pixels before blending.
+        batch_size: Frames processed per mini-batch to keep RAM low on long videos.
+
+    Returns:
+        High-resolution blended video [3, T, H_hi, W_hi] float32 in [0, 1].
+    """
+    import torch.nn.functional as F
+
+    if warped_highres.ndim != 4 or warped_highres.shape[0] != 3:
+        raise ValueError(f"Expected warped_highres [3,T,H,W], got {tuple(warped_highres.shape)}")
+    _, t_len, h_hi, w_hi = warped_highres.shape
+
+    # Pre-match diffusion color to high-res warped valid pixels at diffusion resolution
+    # (fast and memory-efficient, with identical valid-region statistics).
+    diff_matched = diff_video.detach().cpu().float()
+    if match_color:
+        _, _, h_lo, w_lo = diff_matched.shape
+        warp_lo = F.interpolate(
+            warped_highres.permute(1, 0, 2, 3).float(),
+            size=(h_lo, w_lo),
+            mode="bilinear",
+            align_corners=False,
+        ).permute(1, 0, 2, 3)
+        mask_lo = F.interpolate(
+            valid_mask_highres.permute(1, 0, 2, 3).float(),
+            size=(h_lo, w_lo),
+            mode="nearest",
+        ).permute(1, 0, 2, 3)
+        diff_matched = match_color_and_luminance(
+            diff_matched, warp_lo, mask_lo, ref_smooth_window=7
+        )
+
+    out = torch.empty((3, t_len, h_hi, w_hi), dtype=torch.float32)
+    step = max(1, int(batch_size))
+    for s in range(0, t_len, step):
+        e = min(s + step, t_len)
+        w_batch = warped_highres[:, s:e].float()  # [3, B, H_hi, W_hi]
+        m_batch = valid_mask_highres[:, s:e].permute(1, 0, 2, 3).float()  # [B, 1, H_hi, W_hi]
+        d_batch = diff_matched[:, s:e].permute(1, 0, 2, 3)  # [B, 3, H_lo, W_lo]
+
+        if d_batch.shape[-2:] != (h_hi, w_hi):
+            d_hi = F.interpolate(
+                d_batch, size=(h_hi, w_hi), mode="bicubic", align_corners=False
+            ).clamp(0.0, 1.0)
+        else:
+            d_hi = d_batch
+        d_hi = d_hi.permute(1, 0, 2, 3)  # [3, B, H_hi, W_hi]
+
+        weight = _feather_hole_mask_batch(m_batch, dilate_px=dilate_px, feather_px=feather_px)
+        weight = weight.permute(1, 0, 2, 3)  # [1, B, H_hi, W_hi]
+
+        out[:, s:e] = ((1.0 - weight) * w_batch + weight * d_hi).clamp(0.0, 1.0)
+
+    return out
+
+
 def probe_video_fps(video_path: str | Path) -> float | None:
     """Read source video FPS via OpenCV (returns None on failure)."""
     if cv2 is None:

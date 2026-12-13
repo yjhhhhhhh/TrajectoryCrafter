@@ -287,6 +287,24 @@ def get_parser():
         default=False,
         help='Keep intermediate chunks/chunk_*.pt cache files after completion (deleted by default to save disk)',
     )
+    parser.add_argument(
+        '--blend_dilate_px',
+        type=int,
+        default=4,
+        help='Hole dilation radius (px at proc resolution) before mask-feathered blending into gen_blended.mp4',
+    )
+    parser.add_argument(
+        '--blend_feather_px',
+        type=int,
+        default=8,
+        help='Outward Gaussian feather radius (px at proc resolution) for seamless mask blending',
+    )
+    parser.add_argument(
+        '--no_blend',
+        action='store_true',
+        default=False,
+        help='Skip generating high-resolution mask-feathered gen_blended.mp4 and viz_blended.mp4',
+    )
 
     return parser
 

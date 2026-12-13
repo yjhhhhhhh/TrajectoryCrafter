@@ -14,6 +14,7 @@ from models.autoencoder_magvit import AutoencoderKLCogVideoX
 from models.pipeline_trajectorycrafter import TrajCrafter_Pipeline
 from models.stabilize_utils import (
     align_disparity_to_colmap,
+    blend_warped_with_diffusion,
     build_hybrid_reference,
     compute_chunk_windows,
     cosine_blend_weights,
@@ -873,6 +874,15 @@ class TrajCrafter:
         frames_cpu = torch.from_numpy(frames_np).permute(0, 3, 1, 2)  # [N, 3, H, W] in [0,1]
         del warped_list, mask_list, frames_np
 
+        do_blend = not getattr(opts, "no_blend", False)
+        if do_blend and not opts.render_only:
+            # Keep compact float16 high-res copies on CPU for final mask-feathered compositing
+            frames_hi_fp16 = frames_cpu.permute(1, 0, 2, 3).to(torch.float16).contiguous()
+            cond_hi_fp16 = cond_video_cpu.permute(1, 0, 2, 3).to(torch.float16).contiguous()
+            mask_hi_fp16 = cond_masks_cpu.permute(1, 0, 2, 3).to(torch.float16).contiguous()
+        else:
+            frames_hi_fp16 = cond_hi_fp16 = mask_hi_fp16 = None
+
         # Resize to diffusion resolution
         frames_rs = F.interpolate(
             frames_cpu, size=(sample_h, sample_w), mode="bilinear", align_corners=False
@@ -958,8 +968,15 @@ class TrajCrafter:
                         prev_ov_slice = prev_vid[
                             :, ov_start - prev_s : ov_end - prev_s
                         ].unsqueeze(0)
-                        c_video[:, :, ov_start - s : ov_end - s] = prev_ov_slice
-                        c_mask[:, :, ov_start - s : ov_end - s] = 0.0
+                        # Only carry previous chunk's inpainted pixels into hole regions so
+                        # valid projected pixels stay geometrically sharp (prevents chunk-tail drift).
+                        sl = slice(ov_start - s, ov_end - s)
+                        hole_ov = c_mask[:, :, sl] > 127.5
+                        hole_ov_rgb = hole_ov.expand_as(prev_ov_slice)
+                        c_video[:, :, sl] = torch.where(
+                            hole_ov_rgb, prev_ov_slice, c_video[:, :, sl]
+                        )
+                        c_mask[:, :, sl] = 0.0
 
                 c_ref = build_hybrid_reference(
                     frames_01[:, :, s:e], prev_ov_slice, max_ref=10
@@ -1025,7 +1042,7 @@ class TrajCrafter:
             if mux_source_audio(gen_path, opts.source_video, audio_out):
                 print(f"==> [Stabilize] Muxed original audio -> {audio_out}")
 
-        # Side-by-side comparison video (full length, original FPS)
+        # Side-by-side comparison video (pure diffusion)
         left = frames_01[0].cpu().float()
         interval = torch.ones((3, n_frames, sample_h, 24), dtype=torch.float32)
         viz = torch.cat((left, interval, final_gen), dim=3)
@@ -1035,12 +1052,48 @@ class TrajCrafter:
             fps=out_fps,
         )
 
+        # High-resolution mask-feathered composite (keeps sharp projected pixels, fills only holes with diffusion)
+        if do_blend and cond_hi_fp16 is not None and mask_hi_fp16 is not None and frames_hi_fp16 is not None:
+            dilate_px = int(getattr(opts, "blend_dilate_px", 4))
+            feather_px = int(getattr(opts, "blend_feather_px", 8))
+            print(
+                f"==> [Stabilize] Compositing high-res mask-feathered output "
+                f"({proc_w}x{proc_h}, dilate={dilate_px}px, feather={feather_px}px)..."
+            )
+            blended_hi = blend_warped_with_diffusion(
+                cond_hi_fp16,
+                mask_hi_fp16,
+                final_gen,
+                dilate_px=dilate_px,
+                feather_px=feather_px,
+                match_color=do_color_match,
+            )
+            blended_path = os.path.join(opts.save_dir, "gen_blended.mp4")
+            save_video(blended_hi.permute(1, 2, 3, 0), blended_path, fps=out_fps)
+
+            if opts.source_video is not None:
+                blended_audio = os.path.join(opts.save_dir, "gen_blended_with_audio.mp4")
+                if mux_source_audio(blended_path, opts.source_video, blended_audio):
+                    print(f"==> [Stabilize] Muxed original audio -> {blended_audio}")
+
+            # High-res side-by-side comparison video
+            left_hi = frames_hi_fp16.float()
+            interval_hi = torch.ones((3, n_frames, proc_h, 24), dtype=torch.float32)
+            viz_hi = torch.cat((left_hi, interval_hi, blended_hi), dim=3)
+            save_video(
+                viz_hi.permute(1, 2, 3, 0),
+                os.path.join(opts.save_dir, "viz_blended.mp4"),
+                fps=out_fps,
+            )
+            del blended_hi, left_hi, viz_hi, frames_hi_fp16, cond_hi_fp16, mask_hi_fp16
+            print(f"==> [Stabilize] High-res blended output saved to: {blended_path}")
+
         # Clean up large temporary chunk tensor caches after final video is safely written
         if not getattr(opts, "keep_chunks", False) and chunk_dir.is_dir():
             shutil.rmtree(chunk_dir, ignore_errors=True)
             print(f"==> [Stabilize] Cleaned temporary chunk cache: {chunk_dir}")
 
-        print(f"==> [Stabilize] Completed! Output video saved to: {gen_path}")
+        print(f"==> [Stabilize] Completed! Pure diffusion saved to: {gen_path}")
 
     def run_gradio(self, input_video, stride, radius_scale, pose, steps, seed):
         frames = read_video_frames(
