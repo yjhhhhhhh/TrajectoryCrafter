@@ -2,19 +2,25 @@
 set -euo pipefail
 
 # ==============================================================================
-# One-click server script: Video -> StabiGS Trajectory Stabilization -> TrajectoryCrafter
+# One-click server script: Video -> StabiGS Trajectory Stabilization -> 3D Warp -> ProPainter / Diffusion
 #
 # Examples:
-#   # 1. Full end-to-end stabilization from a raw shaky video:
+#   # 1. Default (ProPainter pure hole-inpainting, fast & sharp HD):
 #   bash traj_stabilizer/run_stabilize_server.sh /Data/yanjiahui/datasets/TrajectoryCrafter/videos/test.mp4
 #
-#   # 2. Only generate stabilized camera trajectory (no diffusion):
+#   # 2. Severe walking/running shake (mild 6% center crop before ProPainter):
+#   bash traj_stabilizer/run_stabilize_server.sh /path/to/test.mp4 --crop-ratio 0.06
+#
+#   # 3. Switch back to legacy 5B TrajectoryCrafter diffusion backend:
+#   bash traj_stabilizer/run_stabilize_server.sh /path/to/test.mp4 --inpaint-backend diffusion
+#
+#   # 4. Only generate stabilized camera trajectory (no warping / inpainting):
 #   bash traj_stabilizer/run_stabilize_server.sh /path/to/test.mp4 --traj-only
 #
-#   # 3. Preview depth + point-cloud stabilized render.mp4 quickly (no diffusion):
+#   # 5. Preview depth + point-cloud stabilized render.mp4 quickly:
 #   bash traj_stabilizer/run_stabilize_server.sh /path/to/test.mp4 --render-only
 #
-#   # 4. Reuse an existing COLMAP sparse/0 (skip frame extraction & COLMAP):
+#   # 6. Reuse an existing COLMAP sparse/0 (skip frame extraction & COLMAP):
 #   bash traj_stabilizer/run_stabilize_server.sh --sparse /path/to/sparse/0 --image-dir /path/to/images
 # ==============================================================================
 
@@ -25,6 +31,7 @@ TC_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
 DATA_ROOT="/Data/yanjiahui/datasets/TrajectoryCrafter"
 RESULT_ROOT="/Data/yanjiahui/results/TrajectoryCrafter"
 CKPT_DIR="${DATA_ROOT}/checkpoints"
+PROPAINTER_ROOT="${DATA_ROOT}/ProPainter"
 CONDA_ENV_SEARCH_ROOT="/Data/yanjiahui/conda_envs"
 
 export HF_HOME="${DATA_ROOT}/hf_cache"
@@ -38,17 +45,27 @@ GPU_ID="${CUDA_VISIBLE_DEVICES:-0}"
 CONFIG_PATH="${SCRIPT_DIR}/configs/pspline_global.yaml"
 STAB_TYPE="6dof"              # "6dof" or "rotation_only"
 SFM_BACKEND="auto"            # "auto", "colmap", "glomap", or "colmap-global"
+INPAINT_BACKEND="propainter"  # "propainter" (default, fast & sharp) or "diffusion" (legacy 5B)
+CROP_RATIO="0.0"              # 0.0 = no crop; e.g. 0.06 removes ~3% per side to shrink extreme holes
+PROPAINTER_SCALE="1.0"        # Initial ProPainter scale (1.0 = full proc res; auto-fallbacks on OOM)
+PROPAINTER_MASK_DILATE="4"    # Hole mask dilation px before ProPainter
+PROPAINTER_SUBVIDEO_LEN="40"
+PROPAINTER_NEIGHBOR_LEN="10"
+PROPAINTER_REF_STRIDE="10"
+PROPAINTER_CHUNK_CORE="100"
+PROPAINTER_CHUNK_CONTEXT="12"
+PROPAINTER_FP32="false"
 LOW_VRAM="True"               # "True" recommended for 24GB GPUs
 CPU_OFFLOAD="sequential"      # "sequential", "model", or "none"
 START_FRAME="0"
-NUM_FRAMES=""                 # empty = process all frames (uses 49-frame sliding window if >49)
+NUM_FRAMES=""                 # empty = process all frames
 CHUNK_OVERLAP="9"
 VIDEO_FPS="30"
 EXTRACT_STRIDE="1"
-GUIDANCE_SCALE=""             # empty = use stabilize default (3.0)
+GUIDANCE_SCALE=""             # empty = use stabilize default (3.0, diffusion backend only)
 PER_CHUNK_PROMPT="false"
 NO_COLOR_MATCH="false"
-KEEP_INTERMEDIATE="false"     # false = auto-delete extracted/undistorted frame images & sfm_work after finish
+KEEP_INTERMEDIATE="false"     # false = auto-delete extracted frames, sfm_work, & temp chunk dirs after finish
 BLEND_DILATE="4"
 BLEND_FEATHER="8"
 NO_BLEND="false"
@@ -67,55 +84,77 @@ Usage:
   bash traj_stabilizer/run_stabilize_server.sh --sparse <sparse/0> --image-dir <images> [options]
 
 Options:
-  --traj-only                 Stop after generating stabilized trajectory package
-  --render-only               Run trajectory + DepthCrafter + point-cloud warp only (fast preview)
-  --stab-type <mode>          6dof (default) or rotation_only
-  --config <yaml>             Trajectory config YAML (default: configs/pspline_global.yaml)
-  --sfm-backend <backend>     auto | colmap | glomap | colmap-global (default: auto)
-  --start-frame <int>         Start frame index for TrajectoryCrafter (default: 0)
-  --num-frames <int>          Number of frames to process (default: all frames)
-  --stride <int>              Frame extraction stride from video (default: 1)
-  --fps <int>                 Output video FPS (default: 30)
-  --cfg <float>               Override diffusion guidance scale (default: 3.0 in stabilize mode)
-  --per-chunk-prompt          Generate a separate BLIP-2 prompt for every 49-frame chunk
-  --no-color-match            Disable luminance/color flicker calibration
-  --blend-dilate <px>         Hole dilation px for high-res gen_blended.mp4 (default: 4)
-  --blend-feather <px>        Outward feather radius px for gen_blended.mp4 (default: 8)
-  --no-blend                  Skip generating high-res mask-feathered gen_blended.mp4
-  --keep-intermediate         Keep temporary extracted/undistorted frame images, sfm_work, and chunk caches
-  --gpu <id>                  CUDA_VISIBLE_DEVICES id (default: 0)
-  --out-name <name>           Custom experiment folder name under ${RESULT_ROOT}
-  --colmap-bin <dir>          Directory containing colmap binary
-  -h, --help                  Show this help
+  --inpaint-backend <name>        propainter (default) or diffusion (legacy 5B CogVideoX)
+  --crop-ratio <float>            Optional center-crop ratio in [0.0, 0.4] before inpainting (default: 0.0)
+  --propainter-root <dir>         ProPainter repo root (default: ${DATA_ROOT}/ProPainter)
+  --propainter-scale <float>      Initial ProPainter resolution scale (default: 1.0)
+  --propainter-mask-dilate <px>   Hole dilation px sent to ProPainter (default: 4)
+  --propainter-subvideo-length <n> ProPainter --subvideo_length (default: 40)
+  --propainter-neighbor-length <n> ProPainter --neighbor_length (default: 10)
+  --propainter-ref-stride <n>     ProPainter --ref_stride (default: 10)
+  --propainter-chunk-core <n>     Outer chunk core frames for long videos (default: 100)
+  --propainter-chunk-context <n>  Symmetric context frames around each chunk (default: 12)
+  --propainter-fp32               Disable --fp16 in ProPainter (default uses --fp16)
+  --traj-only                     Stop after generating stabilized trajectory package
+  --render-only                   Run trajectory + DepthCrafter + point-cloud warp only (fast preview)
+  --stab-type <mode>              6dof (default) or rotation_only
+  --config <yaml>                 Trajectory config YAML (default: configs/pspline_global.yaml)
+  --sfm-backend <backend>         auto | colmap | glomap | colmap-global (default: auto)
+  --start-frame <int>             Start frame index (default: 0)
+  --num-frames <int>              Number of frames to process (default: all frames)
+  --stride <int>                  Frame extraction stride from video (default: 1)
+  --fps <int>                     Output video FPS (default: auto-probe source video or 30)
+  --cfg <float>                   Override diffusion guidance scale (diffusion backend only, default: 3.0)
+  --per-chunk-prompt              Generate a separate BLIP-2 prompt per 49-frame chunk (diffusion only)
+  --no-color-match                Disable luminance/color flicker calibration (diffusion only)
+  --blend-dilate <px>             Hole dilation px for high-res gen_blended.mp4 (default: 4)
+  --blend-feather <px>            Outward feather radius px for gen_blended.mp4 (default: 8)
+  --no-blend                      Skip high-res mask-feathered compositing into gen_blended.mp4
+  --keep-intermediate             Keep temporary extracted frames, sfm_work, ProPainter tmp & chunk caches
+  --gpu <id>                      CUDA_VISIBLE_DEVICES id (default: 0)
+  --out-name <name>               Custom experiment folder name under ${RESULT_ROOT}
+  --colmap-bin <dir>              Directory containing colmap binary
+  -h, --help                      Show this help
 EOF
 }
 
 while [[ $# -gt 0 ]]; do
     case "$1" in
-        --video)            VIDEO_PATH="$2"; shift 2 ;;
-        --sparse)           SPARSE_DIR="$2"; shift 2 ;;
-        --image-dir)        IMAGE_DIR="$2"; shift 2 ;;
-        --traj-only)        TRAJ_ONLY="true"; shift ;;
-        --render-only)      RENDER_ONLY="true"; shift ;;
-        --stab-type)        STAB_TYPE="$2"; shift 2 ;;
-        --config)           CONFIG_PATH="$2"; shift 2 ;;
-        --sfm-backend)      SFM_BACKEND="$2"; shift 2 ;;
-        --start-frame)      START_FRAME="$2"; shift 2 ;;
-        --num-frames)       NUM_FRAMES="$2"; shift 2 ;;
-        --stride)           EXTRACT_STRIDE="$2"; shift 2 ;;
-        --fps)              VIDEO_FPS="$2"; shift 2 ;;
-        --cfg)              GUIDANCE_SCALE="$2"; shift 2 ;;
-        --per-chunk-prompt) PER_CHUNK_PROMPT="true"; shift ;;
-        --no-color-match)   NO_COLOR_MATCH="true"; shift ;;
-        --blend-dilate)     BLEND_DILATE="$2"; shift 2 ;;
-        --blend-feather)    BLEND_FEATHER="$2"; shift 2 ;;
-        --no-blend)         NO_BLEND="true"; shift ;;
-        --keep-intermediate) KEEP_INTERMEDIATE="true"; shift ;;
-        --gpu)              GPU_ID="$2"; shift 2 ;;
-        --out-name)         OUT_NAME="$2"; shift 2 ;;
-        --colmap-bin)       COLMAP_BIN_DIR="$2"; shift 2 ;;
-        -h|--help)          usage; exit 0 ;;
-        -*)                 echo "Unknown option: $1" >&2; usage; exit 1 ;;
+        --video)                      VIDEO_PATH="$2"; shift 2 ;;
+        --sparse)                     SPARSE_DIR="$2"; shift 2 ;;
+        --image-dir)                  IMAGE_DIR="$2"; shift 2 ;;
+        --inpaint-backend)            INPAINT_BACKEND="$2"; shift 2 ;;
+        --crop-ratio)                 CROP_RATIO="$2"; shift 2 ;;
+        --propainter-root)            PROPAINTER_ROOT="$2"; shift 2 ;;
+        --propainter-scale)           PROPAINTER_SCALE="$2"; shift 2 ;;
+        --propainter-mask-dilate)     PROPAINTER_MASK_DILATE="$2"; shift 2 ;;
+        --propainter-subvideo-length) PROPAINTER_SUBVIDEO_LEN="$2"; shift 2 ;;
+        --propainter-neighbor-length) PROPAINTER_NEIGHBOR_LEN="$2"; shift 2 ;;
+        --propainter-ref-stride)      PROPAINTER_REF_STRIDE="$2"; shift 2 ;;
+        --propainter-chunk-core)      PROPAINTER_CHUNK_CORE="$2"; shift 2 ;;
+        --propainter-chunk-context)   PROPAINTER_CHUNK_CONTEXT="$2"; shift 2 ;;
+        --propainter-fp32)            PROPAINTER_FP32="true"; shift ;;
+        --traj-only)                  TRAJ_ONLY="true"; shift ;;
+        --render-only)                RENDER_ONLY="true"; shift ;;
+        --stab-type)                  STAB_TYPE="$2"; shift 2 ;;
+        --config)                     CONFIG_PATH="$2"; shift 2 ;;
+        --sfm-backend)                SFM_BACKEND="$2"; shift 2 ;;
+        --start-frame)                START_FRAME="$2"; shift 2 ;;
+        --num-frames)                 NUM_FRAMES="$2"; shift 2 ;;
+        --stride)                     EXTRACT_STRIDE="$2"; shift 2 ;;
+        --fps)                        VIDEO_FPS="$2"; shift 2 ;;
+        --cfg)                        GUIDANCE_SCALE="$2"; shift 2 ;;
+        --per-chunk-prompt)           PER_CHUNK_PROMPT="true"; shift ;;
+        --no-color-match)             NO_COLOR_MATCH="true"; shift ;;
+        --blend-dilate)               BLEND_DILATE="$2"; shift 2 ;;
+        --blend-feather)              BLEND_FEATHER="$2"; shift 2 ;;
+        --no-blend)                   NO_BLEND="true"; shift ;;
+        --keep-intermediate)          KEEP_INTERMEDIATE="true"; shift ;;
+        --gpu)                        GPU_ID="$2"; shift 2 ;;
+        --out-name)                   OUT_NAME="$2"; shift 2 ;;
+        --colmap-bin)                 COLMAP_BIN_DIR="$2"; shift 2 ;;
+        -h|--help)                    usage; exit 0 ;;
+        -*)                           echo "Unknown option: $1" >&2; usage; exit 1 ;;
         *)
             if [[ -z "${VIDEO_PATH}" ]]; then
                 VIDEO_PATH="$1"
@@ -130,6 +169,19 @@ if [[ -z "${VIDEO_PATH}" && -z "${SPARSE_DIR}" ]]; then
     echo "Error: Please pass a video file or --sparse <sparse/0>." >&2
     usage
     exit 1
+fi
+
+if [[ "${INPAINT_BACKEND}" != "propainter" && "${INPAINT_BACKEND}" != "diffusion" ]]; then
+    echo "[ERROR] Invalid --inpaint-backend: '${INPAINT_BACKEND}' (must be 'propainter' or 'diffusion')." >&2
+    exit 1
+fi
+
+if [[ "${INPAINT_BACKEND}" == "propainter" && "${TRAJ_ONLY}" != "true" && "${RENDER_ONLY}" != "true" ]]; then
+    if [[ ! -f "${PROPAINTER_ROOT}/inference_propainter.py" ]]; then
+        echo "[ERROR] ProPainter inference script not found: ${PROPAINTER_ROOT}/inference_propainter.py" >&2
+        echo "        Place ProPainter at ${PROPAINTER_ROOT} or override via --propainter-root <dir>." >&2
+        exit 1
+    fi
 fi
 
 # Pin the active Python interpreter (e.g. trajcrafter conda env) before discovering COLMAP.
@@ -193,6 +245,11 @@ echo " Output Root : ${VIDEO_OUT_ROOT}"
 echo " Python      : ${PYTHON_BIN}"
 echo " Config      : ${CONFIG_PATH}"
 echo " Stab Type   : ${STAB_TYPE}"
+echo " Backend     : ${INPAINT_BACKEND}"
+echo " Crop Ratio  : ${CROP_RATIO}"
+if [[ "${INPAINT_BACKEND}" == "propainter" ]]; then
+    echo " ProPainter  : ${PROPAINTER_ROOT} (scale=${PROPAINTER_SCALE}, core=${PROPAINTER_CHUNK_CORE}, ctx=${PROPAINTER_CHUNK_CONTEXT})"
+fi
 echo " GPU         : ${GPU_ID}"
 echo "============================================================"
 
@@ -228,10 +285,20 @@ if [[ "${TRAJ_ONLY}" == "true" ]]; then
     exit 0
 fi
 
-# ---------- Step 2: Run native TrajectoryCrafter (--mode stabilize) ----------
+# ---------- Step 2: Run 3D warp + hole inpainting (--mode stabilize) ----------
 TC_CMD=(
     "${PYTHON_BIN}" "${TC_ROOT}/inference.py"
     --mode stabilize
+    --inpaint_backend "${INPAINT_BACKEND}"
+    --crop_ratio "${CROP_RATIO}"
+    --propainter_root "${PROPAINTER_ROOT}"
+    --propainter_scale "${PROPAINTER_SCALE}"
+    --propainter_mask_dilate "${PROPAINTER_MASK_DILATE}"
+    --propainter_subvideo_length "${PROPAINTER_SUBVIDEO_LEN}"
+    --propainter_neighbor_length "${PROPAINTER_NEIGHBOR_LEN}"
+    --propainter_ref_stride "${PROPAINTER_REF_STRIDE}"
+    --propainter_chunk_core "${PROPAINTER_CHUNK_CORE}"
+    --propainter_chunk_context "${PROPAINTER_CHUNK_CONTEXT}"
     --traj_pt "${TRAJ_PT}"
     --out_dir "${VIDEO_OUT_ROOT}"
     --exp_name "video_${STAB_TYPE}"
@@ -267,18 +334,21 @@ fi
 if [[ "${NO_COLOR_MATCH}" == "true" ]]; then
     TC_CMD+=(--no_color_match)
 fi
+if [[ "${PROPAINTER_FP32}" == "true" ]]; then
+    TC_CMD+=(--propainter_fp32)
+fi
 TC_CMD+=(--blend_dilate_px "${BLEND_DILATE}" --blend_feather_px "${BLEND_FEATHER}")
 if [[ "${NO_BLEND}" == "true" ]]; then
     TC_CMD+=(--no_blend)
 fi
 if [[ "${KEEP_INTERMEDIATE}" == "true" ]]; then
-    TC_CMD+=(--keep_chunks)
+    TC_CMD+=(--keep_intermediate --keep_chunks)
 fi
 if [[ "${RENDER_ONLY}" == "true" ]]; then
     TC_CMD+=(--render_only)
 fi
 
-echo "[Step 2/2] Running native TrajectoryCrafter (--mode stabilize)..."
+echo "[Step 2/2] Running 3D warp + ${INPAINT_BACKEND} inpainting (--mode stabilize)..."
 CUDA_VISIBLE_DEVICES="${GPU_ID}" "${TC_CMD[@]}"
 
 # ---------- Auto-clean temporary frame image folders & COLMAP workspace after final video ----------
@@ -291,9 +361,12 @@ if [[ "${KEEP_INTERMEDIATE}" != "true" && "${RENDER_ONLY}" != "true" && -z "${SP
 fi
 
 echo "============================================================"
-echo "[ALL DONE]"
+echo "[ALL DONE] (backend=${INPAINT_BACKEND}, crop_ratio=${CROP_RATIO})"
 echo "  Trajectory    : ${TRAJ_OUT_DIR}"
 echo "  Blended (HD)  : ${VIDEO_OUT_ROOT}/video_${STAB_TYPE}/gen_blended.mp4"
-echo "  Diffusion     : ${VIDEO_OUT_ROOT}/video_${STAB_TYPE}/gen.mp4"
+echo "  Raw Inpaint   : ${VIDEO_OUT_ROOT}/video_${STAB_TYPE}/gen.mp4"
 echo "  Compare (HD)  : ${VIDEO_OUT_ROOT}/video_${STAB_TYPE}/viz_blended.mp4"
+if [[ -n "${VIDEO_PATH}" ]]; then
+    echo "  With Audio    : ${VIDEO_OUT_ROOT}/video_${STAB_TYPE}/gen_blended_with_audio.mp4"
+fi
 echo "============================================================"

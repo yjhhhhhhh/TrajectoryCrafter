@@ -8,30 +8,41 @@
 
 ### 1. 一键全流程视频防抖（最推荐）
 
-输入原始抖动视频，自动完成：`抽帧 → COLMAP 位姿估计 → StabiGS 轨迹去抖 → TrajectoryCrafter 完整视频生成 → 自动清理中间图片与分块缓存`。
+输入原始抖动视频，自动完成：`抽帧 → COLMAP 位姿估计 → StabiGS 轨迹去抖 → DepthCrafter 3D 点云重投影 → ProPainter 高清纯补洞（默认，或切回 5B 扩散） → 高清羽化贴回 & 合回原音轨 → 自动清理中间图片与临时目录`。
+
+> **ProPainter 路径约定（默认模式必需）**：请将 ProPainter 源码与权重放在 `/Data/yanjiahui/datasets/TrajectoryCrafter/ProPainter/`，其中 `weights/` 目录下包含 `ProPainter.pth`、`recurrent_flow_completion.pth`、`raft-things.pth`。在默认的 `--inpaint-backend propainter` 模式下，脚本会**完全跳过 BLIP-2 和 5B CogVideoX 模型加载**，速度大幅提升，且已知有效区域 100% 保留高分辨率原图锐利像素。
 
 ```bash
 cd ~/TrajectoryCrafter
 conda activate trajcrafter
 
-# 1）默认推荐：全局 P-Spline 6-DoF 防抖（完整长度、24GB 显存模式、自动防闪烁、结束后自动删中间图片）
+# 1）默认推荐：6-DoF 轨迹防抖 + ProPainter 高清纯补洞（24GB 显存友好、自动 OOM 降配重试、结束后自动删临时文件）
 ./traj_stabilizer/run_stabilize_server.sh /Data/yanjiahui/datasets/TrajectoryCrafter/videos/你的视频.mp4
 
-# 2）先用前 49 帧快速试效果（推荐新视频先试）
-./traj_stabilizer/run_stabilize_server.sh /Data/yanjiahui/datasets/TrajectoryCrafter/videos/你的视频.mp4 --num-frames 49
+# 2）剧烈走路 / 跑步导致边缘黑洞超过 15% 时：加入轻度 6% 中心缩放裁剪（四周各裁约 3%）
+./traj_stabilizer/run_stabilize_server.sh /Data/yanjiahui/datasets/TrajectoryCrafter/videos/你的视频.mp4 --crop-ratio 0.06
 
-# 3）几秒钟快速预览防抖投影 render.mp4（不跑 50 步扩散，用于检查轨迹和深度对齐是否正常）
+# 3）使用全局 SfM（colmap-global）处理 COLMAP 增量建图失败的长视频
+./traj_stabilizer/run_stabilize_server.sh /Data/yanjiahui/datasets/TrajectoryCrafter/videos/你的视频.mp4 --sfm-backend colmap-global
+
+# 4）切回原版 5B TrajectoryCrafter 扩散补洞后端（100% 向后兼容）
+./traj_stabilizer/run_stabilize_server.sh /Data/yanjiahui/datasets/TrajectoryCrafter/videos/你的视频.mp4 --inpaint-backend diffusion
+
+# 5）先用前 60 帧快速试效果（推荐新视频先试）
+./traj_stabilizer/run_stabilize_server.sh /Data/yanjiahui/datasets/TrajectoryCrafter/videos/你的视频.mp4 --num-frames 60
+
+# 6）几秒钟快速预览防抖投影 render.mp4（不跑补洞，用于检查轨迹和深度对齐是否正常）
 ./traj_stabilizer/run_stabilize_server.sh /Data/yanjiahui/datasets/TrajectoryCrafter/videos/你的视频.mp4 --render-only
 
-# 4）纯旋转防抖兜底（当 6-DoF 深度对齐不准或动态物体太多时使用）
+# 7）纯旋转防抖兜底（当 6-DoF 深度对齐不准或动态物体太多时使用）
 ./traj_stabilizer/run_stabilize_server.sh /Data/yanjiahui/datasets/TrajectoryCrafter/videos/你的视频.mp4 --stab-type rotation_only
 
-# 5）已有 COLMAP sparse/0 时直接复用（跳过抽帧和 COLMAP）
+# 8）已有 COLMAP sparse/0 时直接复用（跳过抽帧和 COLMAP）
 ./traj_stabilizer/run_stabilize_server.sh \
     --sparse /path/to/colmap/sparse/0 \
     --image-dir /path/to/images
 
-# 6）只生成去抖相机轨迹（不跑 TrajectoryCrafter）
+# 9）只生成去抖相机轨迹（不跑重投影与补洞）
 ./traj_stabilizer/run_stabilize_server.sh /Data/yanjiahui/datasets/TrajectoryCrafter/videos/你的视频.mp4 --traj-only
 ```
 
@@ -50,13 +61,43 @@ python traj_stabilizer/stabilize_trajectory.py \
     --device cpu
 ```
 
-#### Step 2：直接调用原生 `inference.py --mode stabilize` 生成完整防抖视频
+#### Step 2：直接调用 `inference.py --mode stabilize` 生成完整防抖视频
+
+**方式 A：ProPainter 高清纯补洞模式（默认推荐，无需加载 BLIP-2 与 5B 扩散模型）**
+
+```bash
+CKPT_DIR=/Data/yanjiahui/datasets/TrajectoryCrafter/checkpoints
+PROPAINTER_ROOT=/Data/yanjiahui/datasets/TrajectoryCrafter/ProPainter
+
+CUDA_VISIBLE_DEVICES=0 python inference.py \
+    --mode stabilize \
+    --inpaint_backend propainter \
+    --propainter_root "${PROPAINTER_ROOT}" \
+    --propainter_scale 1.0 \
+    --propainter_mask_dilate 4 \
+    --propainter_chunk_core 100 \
+    --propainter_chunk_context 12 \
+    --crop_ratio 0.0 \
+    --traj_pt /Data/yanjiahui/results/TrajectoryCrafter/my_exp/trajectory/trajectorycrafter_poses.pt \
+    --source_video /Data/yanjiahui/datasets/TrajectoryCrafter/videos/你的视频.mp4 \
+    --out_dir /Data/yanjiahui/results/TrajectoryCrafter \
+    --exp_name my_exp_video \
+    --stab_type 6dof \
+    --mask \
+    --low_gpu_memory_mode True \
+    --cpu_offload sequential \
+    --unet_path "${CKPT_DIR}/DepthCrafter" \
+    --pre_train_path "${CKPT_DIR}/stable-video-diffusion-img2vid-xt"
+```
+
+**方式 B：原版 5B TrajectoryCrafter 扩散补洞模式（向后兼容）**
 
 ```bash
 CKPT_DIR=/Data/yanjiahui/datasets/TrajectoryCrafter/checkpoints
 
 CUDA_VISIBLE_DEVICES=0 python inference.py \
     --mode stabilize \
+    --inpaint_backend diffusion \
     --traj_pt /Data/yanjiahui/results/TrajectoryCrafter/my_exp/trajectory/trajectorycrafter_poses.pt \
     --source_video /Data/yanjiahui/datasets/TrajectoryCrafter/videos/你的视频.mp4 \
     --out_dir /Data/yanjiahui/results/TrajectoryCrafter \
@@ -110,19 +151,33 @@ CUDA_VISIBLE_DEVICES=0 python inference.py \
 | :--- | :--- | :--- |
 | `<video.mp4>` / `--video` | 必填（或用 `--sparse`） | 输入原始抖动视频路径 |
 | `--sparse` & `--image-dir` | 空 | 已有 COLMAP `sparse/0` 和对应图片目录时传入，跳过耗时的抽帧与 COLMAP |
-| `--config` | `configs/pspline_global.yaml` | 轨迹去抖算法配置文件（详见下文“四、去抖配置选择”） |
+| `--inpaint-backend` | `propainter` | 黑洞修补后端：`propainter`（默认，高速高清纯补洞，跳过 BLIP-2/5B 扩散）或 `diffusion`（原版 5B CogVideoX） |
+| `--crop-ratio` | `0.0` | 3D 重投影后、补洞前的可选中心缩放裁剪比例（范围 `0.0 ~ 0.4`）。`0.0` 不裁剪；跑步等超大黑边场景建议 `0.06 ~ 0.10`（四周各裁 3%~5%）显著减小黑洞 |
+| `--propainter-root` | `${DATA_ROOT}/ProPainter` | ProPainter 源码与 `weights/` 目录路径 |
+| `--propainter-scale` | `1.0` | ProPainter 初始推理分辨率缩放比（`1.0` = 满 `1024×576`；24GB 显存如触发 OOM 会自动逐档降到 `0.75` / `0.50` 重试） |
+| `--propainter-mask-dilate` | `4` | 送入 ProPainter 前对反转后的黑洞 mask 进行膨胀的像素半径（消除点云边缘锯齿残留） |
+| `--propainter-subvideo-length` | `40` | ProPainter 内部 `--subvideo_length` 窗口长度（首档值，OOM 时自动减小） |
+| `--propainter-neighbor-length` | `10` | ProPainter 内部局部邻域帧数 `--neighbor_length` |
+| `--propainter-ref-stride` | `10` | ProPainter 全局参考帧步长 `--ref_stride` |
+| `--propainter-chunk-core` | `100` | 长视频外层分块的核心帧数（每块只拼回核心帧） |
+| `--propainter-chunk-context` | `12` | 每个外层分块前后额外携带的上下文帧数，保证块边界光流连续无接缝 |
+| `--propainter-fp32` | 关闭（默认 `--fp16`） | 关闭 ProPainter 的 `--fp16` 半精度推理 |
+| `--config` | `configs/pspline_global.yaml` | 轨迹去抖算法配置文件（详见下文“三、4 套轨迹去抖配置文件怎么选”） |
 | `--stab-type` | `6dof` | 防抖自由度：`6dof`（旋转+平移全防抖，需深度尺度对齐）；`rotation_only`（纯旋转防抖，免深度尺度依赖，最稳妥的兜底选项） |
 | `--sfm-backend` | `auto` | 位姿估计后端：`auto`（有 `glomap` 用 `glomap`，否则用 `colmap` 增量建图），也可显式指定 `colmap` / `glomap` / `colmap-global` |
 | `--start-frame` | `0` | 从第几帧开始生成视频 |
-| `--num-frames` | 全部帧 | 生成总帧数；不填则自动用 49 帧滑动窗口跑完整条视频 |
+| `--num-frames` | 全部帧 | 生成总帧数；不填则自动分块跑完整条视频 |
 | `--stride` | `1` | 从视频抽帧的步长（如 `2` 表示隔一帧抽一帧；正常防抖建议保持 `1`） |
-| `--fps` | 自动读取原片（无原片默认 `30`） | 输出视频帧率；传入原视频时会自动探测原 FPS 并合回原音轨 |
-| `--cfg` | `3.0` | 透传给扩散模型的 `--diffusion_guidance_scale`（文本引导强度） |
-| `--per-chunk-prompt` | 关闭 | 开启后每 49 帧窗口单独用 BLIP-2 重新描述（适合场景变化极大的长视频；单一场景建议保持关闭以防块间色调跳变） |
-| `--no-color-match` | 关闭（即默认开启校准） | 关闭基于有效重投影区域的逐帧亮度/色彩防闪烁校准（一般不建议关闭） |
+| `--fps` | 自动读取原片（无原片默认 `30`） | 输出视频帧率；传入原视频时会自动探测原 FPS 并合回原音轨（生成 `gen_blended_with_audio.mp4`） |
+| `--blend-dilate` | `4` | 高清羽化贴回 `gen_blended.mp4` 中，洞区向外膨胀像素宽度 |
+| `--blend-feather` | `8` | 高清羽化贴回 `gen_blended.mp4` 中，洞区向外高斯羽化过渡宽度 |
+| `--no-blend` | 关闭 | 跳过高清羽化贴回（默认生成 `gen_blended.mp4` 与 `viz_blended.mp4`） |
+| `--cfg` | `3.0` | 仅 `diffusion` 后端生效：透传 `--diffusion_guidance_scale` |
+| `--per-chunk-prompt` | 关闭 | 仅 `diffusion` 后端生效：每 49 帧单独用 BLIP-2 生成描述 |
+| `--no-color-match` | 关闭 | 仅 `diffusion` 后端生效：关闭扩散输出的逐帧亮度/色彩防闪烁校准 |
 | `--traj-only` | 关闭 | 只跑完 Step 1 生成去抖轨迹包就停止 |
-| `--render-only` | 关闭 | 跑完轨迹 + DepthCrafter + 点云重投影导出 `render.mp4` 后停止，不跑扩散 |
-| `--keep-intermediate` | 关闭 | 保留抽帧图片目录 `sfm_work` 和临时 `chunks/` 缓存；默认会在最终视频输出完成后自动删除以节省硬盘 |
+| `--render-only` | 关闭 | 跑完轨迹 + DepthCrafter + 点云重投影导出 `render.mp4` 后停止，不跑补洞 |
+| `--keep-intermediate` | 关闭 | 保留抽帧图片目录 `sfm_work`、ProPainter 临时帧目录 `_propainter_tmp` 与扩散分块 `chunks/`；默认在成品视频写完后自动删除 |
 | `--gpu` | `0` | 指定使用的 GPU 编号（`CUDA_VISIBLE_DEVICES`） |
 | `--out-name` | `时间戳_视频名` | 指定 `/Data/yanjiahui/results/TrajectoryCrafter/` 下的结果子文件夹名 |
 | `--colmap-bin` | 自动探测 | 手动指定独立 `colmap` 所在的 `bin` 目录 |
@@ -150,6 +205,15 @@ CUDA_VISIBLE_DEVICES=0 python inference.py \
 | 参数 | 默认值 | 意义与使用建议 |
 | :--- | :--- | :--- |
 | `--mode` | `gradual` | 运行模式：`stabilize`（完整视频防抖）、`gradual`（平滑过渡重定向）、`direct`（直切目标视角）、`bullet`（子弹时间）、`zoom`（希区柯克变焦） |
+| `--inpaint_backend` | `propainter` | `stabilize` 模式的补洞后端：`propainter`（默认，子进程调用 ProPainter 并自动分块与 OOM 降级）或 `diffusion`（原版 5B 扩散） |
+| `--crop_ratio` | `0.0` | 可选中心裁剪比例（`[0.0, 0.4]`），在重投影后、补洞前缩小四周超大黑边并等比缩放回处理分辨率 |
+| `--propainter_root` | `/Data/yanjiahui/datasets/TrajectoryCrafter/ProPainter` | ProPainter 源码与 `weights/` 根目录 |
+| `--propainter_scale` | `1.0` | ProPainter 初始推理分辨率倍率（宽高自动取 8 的倍数）；OOM 时自动按 `1.0 → 1.0(小窗) → 0.75 → 0.50` 多档重试 |
+| `--propainter_mask_dilate` | `4` | ProPainter 输入黑洞 mask（`255`=洞、`0`=已知）的膨胀像素半径；调用 ProPainter 时会自动传 `--mask_dilation 0` 避免二次膨胀 |
+| `--propainter_subvideo_length` / `--propainter_neighbor_length` / `--propainter_ref_stride` | `40` / `10` / `10` | ProPainter 首档推理窗口与参考帧步长参数 |
+| `--propainter_chunk_core` / `--propainter_chunk_context` | `100` / `12` | 长视频分块的核心帧数与两侧对称上下文帧数；零黑洞分块自动跳过 |
+| `--propainter_fp32` | `False` | 禁用 `--fp16`（默认开启半精度省显存） |
+| `--keep_intermediate` | `False` | 保留 ProPainter 临时目录 `_propainter_tmp/` 和扩散 `chunks/` 缓存；默认成品写出后自动清理 |
 | `--traj_pt` | `None` | `stabilize_trajectory.py` 导出的 `trajectorycrafter_poses.pt`（含 `pose_s`、`pose_t`、内参 `K` 和稀疏深度点） |
 | `--stable_traj_json` | `None` | 替代 `--traj_pt`，直接读取 `stable_poses.json`（若不含源轨迹需配合 `--colmap_sparse`） |
 | `--source_video` | `None` | 原始视频路径，用于自动读取原片精确 FPS 并在结尾无损合回原音轨（生成 `gen_with_audio.mp4`） |
@@ -179,15 +243,16 @@ CUDA_VISIBLE_DEVICES=0 python inference.py \
 | `--depth_inference_steps` | `5` | DepthCrafter 深度估计去噪步数，一般保持 `5` 即可 |
 | `--seed` | `43` | 随机种子，保证实验可复现 |
 
-#### 3. 5 个预训练模型路径参数
+#### 3. 预训练模型路径参数
 
-| 参数 | 对应模型 | 作用 |
+| 参数 | 对应模型 | 作用（及所需后端） |
 | :--- | :--- | :--- |
-| `--transformer_path` | `TrajectoryCrafter/TrajectoryCrafter` | 作者训练的核心双流 `CrossTransformer3D` 权重 |
-| `--model_name` | `alibaba-pai/CogVideoX-Fun-V1.1-5b-InP` | 3D VAE、T5 文本编码器与采样调度器 |
-| `--unet_path` | `tencent/DepthCrafter` | 视频深度估计 UNet 权重 |
-| `--pre_train_path` | `stabilityai/stable-video-diffusion-img2vid-xt` | DepthCrafter 的 SVD 底座骨架 |
-| `--blip_path` | `Salesforce/blip2-opt-2.7b` | 看图自动生成英文画面描述 |
+| `--propainter_root` | `sczhou/ProPainter` (`ProPainter.pth`, `recurrent_flow_completion.pth`, `raft-things.pth`) | 光流补全与视频纯补洞模型（`propainter` 默认后端） |
+| `--unet_path` | `tencent/DepthCrafter` | 视频深度估计 UNet 权重（两后端均需） |
+| `--pre_train_path` | `stabilityai/stable-video-diffusion-img2vid-xt` | DepthCrafter 的 SVD 底座骨架（两后端均需） |
+| `--transformer_path` | `TrajectoryCrafter/TrajectoryCrafter` | 作者训练的核心双流 `CrossTransformer3D` 权重（仅 `diffusion` 与重定向模式） |
+| `--model_name` | `alibaba-pai/CogVideoX-Fun-V1.1-5b-InP` | 3D VAE、T5 文本编码器与采样调度器（仅 `diffusion` 与重定向模式） |
+| `--blip_path` | `Salesforce/blip2-opt-2.7b` | 看图自动生成英文画面描述（仅 `diffusion` 与重定向模式） |
 
 ---
 
@@ -213,4 +278,7 @@ CUDA_VISIBLE_DEVICES=0 python inference.py \
 3. **重投影 `render.mp4` 画面变形、拉丝或视差怪异**：
    - 查看 `video_*/depth_alignment.json` 中的 `median_rel_depth_error`；若大于 `0.35` 或稀疏点太少，说明动态物体/弱纹理影响了 6-DoF 深度对齐，改用 `--stab-type rotation_only` 即可恢复稳定。
 4. **24GB 显存报 CUDA OOM**：
-   - 确认开启 `--low_gpu_memory_mode True --cpu_offload sequential`；若是长视频在 DepthCrafter 阶段 OOM，进一步调小 `--window_size 48 --overlap 12`。
+   - **ProPainter 后端**：内建 4 档 OOM 自动降配重试（先缩 `--subvideo_length` / `--neighbor_length`，再降分辨率 `0.75` → `0.50` 并无损 LANCZOS 放回高清分辨率贴回已知区），可在 `video_*/propainter_meta.json` 查看实际命中的档位与重试日志；若想一步到位省显存，可直接传 `--propainter-scale 0.75`。
+   - **DepthCrafter / Diffusion 阶段**：确认开启 `--low_gpu_memory_mode True --cpu_offload sequential`；若是长视频在 DepthCrafter 阶段 OOM，进一步调小 `--window_size 48 --overlap 12`。
+5. **剧烈跑步/手持大幅摇晃导致边缘黑洞过大（15%~25%）**：
+   - 在一键脚本中加 `--crop-ratio 0.06`（或 `0.08`~`0.10`），先裁掉外圈 3%~5% 极端黑边再等比缩放回高清分辨率交由 ProPainter 补洞，可同时提升补洞自然度与推理速度；具体黑洞缩减比例会记录在 `video_*/crop_stats.json` 和 `propainter_meta.json` 中。

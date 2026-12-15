@@ -305,6 +305,79 @@ def get_parser():
         default=False,
         help='Skip generating high-resolution mask-feathered gen_blended.mp4 and viz_blended.mp4',
     )
+    parser.add_argument(
+        '--inpaint_backend',
+        type=str,
+        default='propainter',
+        choices=['propainter', 'diffusion'],
+        help="Hole-inpainting backend for stabilize mode: 'propainter' (default, fast & sharp) or 'diffusion' (legacy 5B CogVideoX)",
+    )
+    parser.add_argument(
+        '--crop_ratio',
+        type=float,
+        default=0.0,
+        help='Optional center-crop ratio in [0.0, 0.4] applied to warped frames/masks before inpainting (default: 0.0)',
+    )
+    parser.add_argument(
+        '--propainter_root',
+        type=str,
+        default='/Data/yanjiahui/datasets/TrajectoryCrafter/ProPainter',
+        help='Path to ProPainter repository root containing inference_propainter.py and weights/',
+    )
+    parser.add_argument(
+        '--propainter_scale',
+        type=float,
+        default=1.0,
+        help='Initial ProPainter processing resolution scale relative to proc_width x proc_height (default: 1.0)',
+    )
+    parser.add_argument(
+        '--propainter_mask_dilate',
+        type=int,
+        default=4,
+        help='Binary hole mask dilation radius (px) before sending to ProPainter (default: 4)',
+    )
+    parser.add_argument(
+        '--propainter_subvideo_length',
+        type=int,
+        default=40,
+        help='ProPainter --subvideo_length for first attempt (default: 40)',
+    )
+    parser.add_argument(
+        '--propainter_neighbor_length',
+        type=int,
+        default=10,
+        help='ProPainter --neighbor_length for first attempt (default: 10)',
+    )
+    parser.add_argument(
+        '--propainter_ref_stride',
+        type=int,
+        default=10,
+        help='ProPainter --ref_stride for first attempt (default: 10)',
+    )
+    parser.add_argument(
+        '--propainter_chunk_core',
+        type=int,
+        default=100,
+        help='Outer chunk core frame count for long-video ProPainter inference (default: 100)',
+    )
+    parser.add_argument(
+        '--propainter_chunk_context',
+        type=int,
+        default=12,
+        help='Symmetric context frames on each side of a ProPainter chunk for temporal flow continuity (default: 12)',
+    )
+    parser.add_argument(
+        '--propainter_fp32',
+        action='store_true',
+        default=False,
+        help='Disable --fp16 when calling ProPainter (default uses --fp16)',
+    )
+    parser.add_argument(
+        '--keep_intermediate',
+        action='store_true',
+        default=False,
+        help='Keep temporary ProPainter chunk directories and diffusion chunk caches after finish',
+    )
 
     return parser
 

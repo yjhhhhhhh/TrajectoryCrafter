@@ -699,29 +699,87 @@ def _feather_hole_mask_batch(
     return torch.maximum(blurred, hole_core).clamp(0.0, 1.0)
 
 
-def blend_warped_with_diffusion(
+def center_crop_and_resize_video(
+    video: torch.Tensor,
+    valid_mask: torch.Tensor,
+    crop_ratio: float,
+) -> tuple[torch.Tensor, torch.Tensor, dict[str, Any]]:
+    """Center-crop warped video & valid mask by `crop_ratio` and resize back to original size.
+
+    Args:
+        video: [N, C, H, W] float tensor in [0, 1].
+        valid_mask: [N, 1, H, W] float tensor (1=valid, 0=hole).
+        crop_ratio: Total fraction removed along each axis in [0.0, 0.4].
+            E.g., 0.06 crops ~3% from left/right and ~3% from top/bottom, keeping the
+            central 94% x 94% region and scaling it back to (H, W).
+
+    Returns:
+        (cropped_resized_video, cropped_resized_mask, stats_dict)
+    """
+    import torch.nn.functional as F
+
+    ratio = float(crop_ratio)
+    if ratio < 0.0 or ratio >= 0.5:
+        raise ValueError(f"crop_ratio must lie in [0.0, 0.5), got {ratio}")
+
+    hole_before = float((1.0 - valid_mask).clamp(0.0, 1.0).mean().item())
+    if ratio <= 1e-6:
+        return video, valid_mask, {
+            "crop_ratio": 0.0,
+            "hole_ratio_before": hole_before,
+            "hole_ratio_after": hole_before,
+        }
+
+    _, _, h, w = video.shape
+    dy = int(round(h * ratio * 0.5))
+    dx = int(round(w * ratio * 0.5))
+    dy = min(dy, max(0, (h - 16) // 2))
+    dx = min(dx, max(0, (w - 16) // 2))
+
+    y0, y1 = dy, h - dy
+    x0, x1 = dx, w - dx
+
+    vid_crop = video[:, :, y0:y1, x0:x1]
+    msk_crop = valid_mask[:, :, y0:y1, x0:x1]
+
+    vid_out = F.interpolate(
+        vid_crop, size=(h, w), mode="bicubic", align_corners=False
+    ).clamp(0.0, 1.0)
+    msk_out = F.interpolate(msk_crop, size=(h, w), mode="nearest")
+    hole_after = float((1.0 - msk_out).clamp(0.0, 1.0).mean().item())
+
+    return vid_out, msk_out, {
+        "crop_ratio": ratio,
+        "crop_box_xyxy": [x0, y0, x1, y1],
+        "cropped_size": [x1 - x0, y1 - y0],
+        "output_size": [w, h],
+        "hole_ratio_before": hole_before,
+        "hole_ratio_after": hole_after,
+    }
+
+
+def blend_warped_with_inpaint(
     warped_highres: torch.Tensor,
     valid_mask_highres: torch.Tensor,
-    diff_video: torch.Tensor,
+    inpainted_video: torch.Tensor,
     *,
     dilate_px: int = 4,
     feather_px: int = 8,
     match_color: bool = True,
     batch_size: int = 16,
 ) -> torch.Tensor:
-    """Composite diffusion-inpainted holes onto high-resolution warped frames.
+    """Composite inpainted holes (ProPainter or diffusion) onto high-resolution warped frames.
 
-    Keeps sharp original projected pixels wherever `valid_mask_highres == 1` (preventing
-    diffusion blur, face/text distortion, and chunk-boundary jumps) while smoothly
-    pasting color-matched diffusion content into hole/border regions.
+    Keeps sharp original projected pixels wherever `valid_mask_highres == 1` while smoothly
+    pasting color-matched inpainted content into hole/border regions.
 
     Args:
         warped_highres: [3, T, H_hi, W_hi] float tensor in [0, 1].
         valid_mask_highres: [1, T, H_hi, W_hi] float tensor (1=valid, 0=hole).
-        diff_video: [3, T, H_lo, W_lo] float tensor in [0, 1].
+        inpainted_video: [3, T, H_in, W_in] float tensor in [0, 1].
         dilate_px: Safety dilation around holes to cover point-cloud edge jaggedness.
         feather_px: Outward Gaussian feather radius for seamless blending.
-        match_color: Align diffusion RGB mean/std to high-res valid pixels before blending.
+        match_color: Align inpainted RGB mean/std to high-res valid pixels before blending.
         batch_size: Frames processed per mini-batch to keep RAM low on long videos.
 
     Returns:
@@ -733,24 +791,27 @@ def blend_warped_with_diffusion(
         raise ValueError(f"Expected warped_highres [3,T,H,W], got {tuple(warped_highres.shape)}")
     _, t_len, h_hi, w_hi = warped_highres.shape
 
-    # Pre-match diffusion color to high-res warped valid pixels at diffusion resolution
-    # (fast and memory-efficient, with identical valid-region statistics).
-    diff_matched = diff_video.detach().cpu().float()
+    # Pre-match inpainted color to high-res warped valid pixels at the inpainted resolution.
+    inpaint_matched = inpainted_video.detach().cpu().float()
     if match_color:
-        _, _, h_lo, w_lo = diff_matched.shape
-        warp_lo = F.interpolate(
-            warped_highres.permute(1, 0, 2, 3).float(),
-            size=(h_lo, w_lo),
-            mode="bilinear",
-            align_corners=False,
-        ).permute(1, 0, 2, 3)
-        mask_lo = F.interpolate(
-            valid_mask_highres.permute(1, 0, 2, 3).float(),
-            size=(h_lo, w_lo),
-            mode="nearest",
-        ).permute(1, 0, 2, 3)
-        diff_matched = match_color_and_luminance(
-            diff_matched, warp_lo, mask_lo, ref_smooth_window=7
+        _, _, h_in, w_in = inpaint_matched.shape
+        if (h_in, w_in) != (h_hi, w_hi):
+            warp_ref = F.interpolate(
+                warped_highres.permute(1, 0, 2, 3).float(),
+                size=(h_in, w_in),
+                mode="bilinear",
+                align_corners=False,
+            ).permute(1, 0, 2, 3)
+            mask_ref = F.interpolate(
+                valid_mask_highres.permute(1, 0, 2, 3).float(),
+                size=(h_in, w_in),
+                mode="nearest",
+            ).permute(1, 0, 2, 3)
+        else:
+            warp_ref = warped_highres.float()
+            mask_ref = valid_mask_highres.float()
+        inpaint_matched = match_color_and_luminance(
+            inpaint_matched, warp_ref, mask_ref, ref_smooth_window=7
         )
 
     out = torch.empty((3, t_len, h_hi, w_hi), dtype=torch.float32)
@@ -759,7 +820,7 @@ def blend_warped_with_diffusion(
         e = min(s + step, t_len)
         w_batch = warped_highres[:, s:e].float()  # [3, B, H_hi, W_hi]
         m_batch = valid_mask_highres[:, s:e].permute(1, 0, 2, 3).float()  # [B, 1, H_hi, W_hi]
-        d_batch = diff_matched[:, s:e].permute(1, 0, 2, 3)  # [B, 3, H_lo, W_lo]
+        d_batch = inpaint_matched[:, s:e].permute(1, 0, 2, 3)  # [B, 3, H_in, W_in]
 
         if d_batch.shape[-2:] != (h_hi, w_hi):
             d_hi = F.interpolate(
@@ -775,6 +836,10 @@ def blend_warped_with_diffusion(
         out[:, s:e] = ((1.0 - weight) * w_batch + weight * d_hi).clamp(0.0, 1.0)
 
     return out
+
+
+# Backward-compatible alias
+blend_warped_with_diffusion = blend_warped_with_inpaint
 
 
 def probe_video_fps(video_path: str | Path) -> float | None:

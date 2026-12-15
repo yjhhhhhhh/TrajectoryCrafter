@@ -12,10 +12,12 @@ from PIL import Image
 from models.crosstransformer3d import CrossTransformer3DModel
 from models.autoencoder_magvit import AutoencoderKLCogVideoX
 from models.pipeline_trajectorycrafter import TrajCrafter_Pipeline
+from models.propainter_runner import ProPainterRunConfig, run_propainter_inpainting
 from models.stabilize_utils import (
     align_disparity_to_colmap,
-    blend_warped_with_diffusion,
+    blend_warped_with_inpaint,
     build_hybrid_reference,
+    center_crop_and_resize_video,
     compute_chunk_windows,
     cosine_blend_weights,
     load_aligned_frames,
@@ -725,10 +727,18 @@ class TrajCrafter:
                 out_fps = src_fps
                 print(f"==> Detected source video FPS: {out_fps:.3f}")
 
+        inpaint_backend = str(getattr(opts, "inpaint_backend", "propainter")).lower()
+        if inpaint_backend not in {"propainter", "diffusion"}:
+            raise ValueError(
+                f"Unsupported --inpaint_backend: {inpaint_backend!r}. Use 'propainter' or 'diffusion'."
+            )
+        crop_ratio = float(getattr(opts, "crop_ratio", 0.0))
+
         print(
-            f"==> [Stabilize] frames={n_frames} [{start}..{end - 1}] "
+            f"==> [Stabilize] backend={inpaint_backend}, frames={n_frames} [{start}..{end - 1}] "
             f"(filled_missing={len(pose_data.filled_missing_indices)}), "
-            f"stab_type={opts.stab_type}, proc={proc_w}x{proc_h}, sample={sample_w}x{sample_h}"
+            f"stab_type={opts.stab_type}, proc={proc_w}x{proc_h}, "
+            f"sample={sample_w}x{sample_h}, crop_ratio={crop_ratio:.3f}"
         )
 
         # 1. Load frames strictly aligned to COLMAP + stabilized trajectory order
@@ -736,53 +746,55 @@ class TrajCrafter:
         windows = compute_chunk_windows(
             n_frames, chunk_len=49, overlap=int(opts.chunk_overlap)
         )
-        print(f"==> [Stabilize] Sliding windows ({len(windows)} chunks): {windows}")
 
-        # 2. Generate captions via BLIP-2 (single global prompt by default for consistent
-        # exposure across chunks; optional --per_chunk_prompt for multi-scene long videos)
+        # 2. BLIP-2 captions (ONLY needed for diffusion backend; skipped completely for ProPainter)
         chunk_prompts: list[str] = []
-        if opts.prompt is not None:
-            fixed_prompt = opts.prompt + opts.refine_prompt
-            chunk_prompts = [fixed_prompt for _ in windows]
-        elif not opts.render_only:
-            self.caption_processor = AutoProcessor.from_pretrained(opts.blip_path)
-            self.captioner = Blip2ForConditionalGeneration.from_pretrained(
-                opts.blip_path, torch_dtype=torch.float16
-            ).to(opts.device)
-            if getattr(opts, "per_chunk_prompt", False):
-                print("==> [Stabilize] Running BLIP-2 captioning per 49-frame chunk...")
-                for c_idx, (s, e) in enumerate(windows):
-                    mid_idx = (s + e - 1) // 2
-                    cap = self.get_caption(opts, frames_np[mid_idx])
-                    chunk_prompts.append(cap)
+        if inpaint_backend == "diffusion":
+            print(f"==> [Stabilize] Sliding windows ({len(windows)} chunks): {windows}")
+            if opts.prompt is not None:
+                fixed_prompt = opts.prompt + opts.refine_prompt
+                chunk_prompts = [fixed_prompt for _ in windows]
+            elif not opts.render_only:
+                self.caption_processor = AutoProcessor.from_pretrained(opts.blip_path)
+                self.captioner = Blip2ForConditionalGeneration.from_pretrained(
+                    opts.blip_path, torch_dtype=torch.float16
+                ).to(opts.device)
+                if getattr(opts, "per_chunk_prompt", False):
+                    print("==> [Stabilize] Running BLIP-2 captioning per 49-frame chunk...")
+                    for c_idx, (s, e) in enumerate(windows):
+                        mid_idx = (s + e - 1) // 2
+                        cap = self.get_caption(opts, frames_np[mid_idx])
+                        chunk_prompts.append(cap)
+                        print(
+                            f"    chunk {c_idx + 1}/{len(windows)} [{s}..{e - 1}] (mid={mid_idx}): {cap}"
+                        )
+                else:
+                    mid_global = n_frames // 2
+                    cap = self.get_caption(opts, frames_np[mid_global])
+                    chunk_prompts = [cap for _ in windows]
                     print(
-                        f"    chunk {c_idx + 1}/{len(windows)} [{s}..{e - 1}] (mid={mid_idx}): {cap}"
+                        f"==> [Stabilize] Using single global BLIP-2 prompt (frame {mid_global}): {cap}"
                     )
-            else:
-                mid_global = n_frames // 2
-                cap = self.get_caption(opts, frames_np[mid_global])
-                chunk_prompts = [cap for _ in windows]
-                print(
-                    f"==> [Stabilize] Using single global BLIP-2 prompt (frame {mid_global}): {cap}"
-                )
-            del self.caption_processor
-            del self.captioner
-            self.caption_processor = None
-            self.captioner = None
-            gc.collect()
-            torch.cuda.empty_cache()
+                del self.caption_processor
+                del self.captioner
+                self.caption_processor = None
+                self.captioner = None
+                gc.collect()
+                torch.cuda.empty_cache()
 
-        (Path(opts.save_dir) / "chunk_prompts.json").write_text(
-            json.dumps(
-                [
-                    {"chunk": i, "start": s, "end": e, "prompt": p}
-                    for i, ((s, e), p) in enumerate(zip(windows, chunk_prompts))
-                ],
-                indent=2,
-                ensure_ascii=False,
-            ),
-            encoding="utf-8",
-        )
+            (Path(opts.save_dir) / "chunk_prompts.json").write_text(
+                json.dumps(
+                    [
+                        {"chunk": i, "start": s, "end": e, "prompt": p}
+                        for i, ((s, e), p) in enumerate(zip(windows, chunk_prompts))
+                    ],
+                    indent=2,
+                    ensure_ascii=False,
+                ),
+                encoding="utf-8",
+            )
+        else:
+            print("==> [Stabilize] ProPainter backend selected: skipping BLIP-2 and 5B diffusion models.")
 
         # 3. Depth estimation via DepthCrafter (staged loading & immediate release)
         depth_win = min(int(opts.window_size), 64) if opts.low_gpu_memory_mode else int(opts.window_size)
@@ -874,7 +886,141 @@ class TrajCrafter:
         frames_cpu = torch.from_numpy(frames_np).permute(0, 3, 1, 2)  # [N, 3, H, W] in [0,1]
         del warped_list, mask_list, frames_np
 
+        # Optional mild center crop & rescale to shrink extreme border holes before inpainting
+        cond_video_cpu, cond_masks_cpu, crop_stats = center_crop_and_resize_video(
+            cond_video_cpu, cond_masks_cpu, crop_ratio=crop_ratio
+        )
+        if crop_ratio > 0.0:
+            print(
+                f"==> [Stabilize] Applied center crop_ratio={crop_ratio:.3f}: "
+                f"hole ratio {crop_stats['hole_ratio_before']*100:.2f}% -> "
+                f"{crop_stats['hole_ratio_after']*100:.2f}%"
+            )
+            (Path(opts.save_dir) / "crop_stats.json").write_text(
+                json.dumps(crop_stats, indent=2), encoding="utf-8"
+            )
+
         do_blend = not getattr(opts, "no_blend", False)
+        do_color_match = not getattr(opts, "no_color_match", False)
+        keep_intermediate = bool(
+            getattr(opts, "keep_intermediate", False)
+            or getattr(opts, "keep_chunks", False)
+        )
+
+        # ==================== ProPainter Pure Inpainting Backend ====================
+        if inpaint_backend == "propainter":
+            save_video(
+                frames_cpu.permute(0, 2, 3, 1),
+                os.path.join(opts.save_dir, "input.mp4"),
+                fps=out_fps,
+            )
+            save_video(
+                cond_video_cpu.permute(0, 2, 3, 1),
+                os.path.join(opts.save_dir, "render.mp4"),
+                fps=out_fps,
+            )
+            save_video(
+                cond_masks_cpu.repeat(1, 3, 1, 1).permute(0, 2, 3, 1),
+                os.path.join(opts.save_dir, "mask.mp4"),
+                fps=out_fps,
+            )
+            hole_pct = float((1.0 - cond_masks_cpu).mean().item()) * 100.0
+            print(
+                f"==> [Stabilize] Saved high-res input/render/mask.mp4 ({proc_w}x{proc_h}, "
+                f"avg hole ratio = {hole_pct:.2f}%)"
+            )
+
+            if opts.render_only:
+                print("==> [Stabilize] --render_only enabled; stopping before ProPainter.")
+                return
+
+            frames_hi = frames_cpu.permute(1, 0, 2, 3).contiguous()  # [3, N, H, W]
+            cond_hi = cond_video_cpu.permute(1, 0, 2, 3).contiguous()
+            mask_hi = cond_masks_cpu.permute(1, 0, 2, 3).contiguous()
+            del frames_cpu, cond_video_cpu, cond_masks_cpu
+            gc.collect()
+            torch.cuda.empty_cache()
+
+            pp_work_dir = Path(opts.save_dir) / "_propainter_tmp"
+            pp_cfg = ProPainterRunConfig(
+                propainter_root=Path(opts.propainter_root),
+                scale=float(opts.propainter_scale),
+                mask_dilate=int(opts.propainter_mask_dilate),
+                subvideo_length=int(opts.propainter_subvideo_length),
+                neighbor_length=int(opts.propainter_neighbor_length),
+                ref_stride=int(opts.propainter_ref_stride),
+                chunk_core_frames=int(opts.propainter_chunk_core),
+                chunk_context_frames=int(opts.propainter_chunk_context),
+                fps=out_fps,
+                fp16=not bool(getattr(opts, "propainter_fp32", False)),
+                keep_attempts=keep_intermediate,
+            )
+
+            pp_inpainted, pp_meta = run_propainter_inpainting(
+                cond_hi,
+                mask_hi,
+                work_dir=pp_work_dir,
+                cfg=pp_cfg,
+            )
+            pp_meta["crop_stats"] = crop_stats
+            (Path(opts.save_dir) / "propainter_meta.json").write_text(
+                json.dumps(pp_meta, indent=2, ensure_ascii=False), encoding="utf-8"
+            )
+
+            # Save raw ProPainter output (gen.mp4 + optional audio)
+            gen_path = os.path.join(opts.save_dir, "gen.mp4")
+            save_video(pp_inpainted.permute(1, 2, 3, 0), gen_path, fps=out_fps)
+            if opts.source_video is not None:
+                audio_out = os.path.join(opts.save_dir, "gen_with_audio.mp4")
+                if mux_source_audio(gen_path, opts.source_video, audio_out):
+                    print(f"==> [Stabilize] Muxed original audio -> {audio_out}")
+
+            # High-res feathered paste-back (100% sharp original pixels outside holes)
+            if do_blend:
+                dilate_px = int(getattr(opts, "blend_dilate_px", 4))
+                feather_px = int(getattr(opts, "blend_feather_px", 8))
+                print(
+                    f"==> [Stabilize] Compositing high-res mask-feathered ProPainter output "
+                    f"({proc_w}x{proc_h}, dilate={dilate_px}px, feather={feather_px}px)..."
+                )
+                blended_hi = blend_warped_with_inpaint(
+                    cond_hi,
+                    mask_hi,
+                    pp_inpainted,
+                    dilate_px=dilate_px,
+                    feather_px=feather_px,
+                    match_color=False,
+                )
+            else:
+                blended_hi = pp_inpainted
+
+            blended_path = os.path.join(opts.save_dir, "gen_blended.mp4")
+            save_video(blended_hi.permute(1, 2, 3, 0), blended_path, fps=out_fps)
+            if opts.source_video is not None:
+                blended_audio = os.path.join(opts.save_dir, "gen_blended_with_audio.mp4")
+                if mux_source_audio(blended_path, opts.source_video, blended_audio):
+                    print(f"==> [Stabilize] Muxed original audio -> {blended_audio}")
+
+            # High-res side-by-side comparison video: original uncropped input vs blended output
+            interval_hi = torch.ones((3, n_frames, proc_h, 24), dtype=torch.float32)
+            viz_hi = torch.cat((frames_hi.float(), interval_hi, blended_hi), dim=3)
+            save_video(
+                viz_hi.permute(1, 2, 3, 0),
+                os.path.join(opts.save_dir, "viz_blended.mp4"),
+                fps=out_fps,
+            )
+            del frames_hi, cond_hi, mask_hi, pp_inpainted, blended_hi, viz_hi
+
+            if not keep_intermediate and pp_work_dir.is_dir():
+                shutil.rmtree(pp_work_dir, ignore_errors=True)
+                print(f"==> [Stabilize] Cleaned temporary ProPainter workspace: {pp_work_dir}")
+
+            print(
+                f"==> [Stabilize] ProPainter completed! High-res blended video: {blended_path}"
+            )
+            return
+
+        # ==================== Legacy 5B Diffusion Backend (100% compatible) ====================
         if do_blend and not opts.render_only:
             # Keep compact float16 high-res copies on CPU for final mask-feathered compositing
             frames_hi_fp16 = frames_cpu.permute(1, 0, 2, 3).to(torch.float16).contiguous()
@@ -925,7 +1071,6 @@ class TrajCrafter:
         cond_all = cond_rs.permute(1, 0, 2, 3).unsqueeze(0)
         valid_mask_all = mask_rs.permute(1, 0, 2, 3).unsqueeze(0)  # [1, 1, N, H, W], 1=valid
         mask_all = (1.0 - valid_mask_all) * 255.0
-        do_color_match = not getattr(opts, "no_color_match", False)
 
         # 7. Sliding-window diffusion with color calibration, hybrid reference & resume cache
         chunk_dir = Path(opts.save_dir) / "chunks"
@@ -1060,7 +1205,7 @@ class TrajCrafter:
                 f"==> [Stabilize] Compositing high-res mask-feathered output "
                 f"({proc_w}x{proc_h}, dilate={dilate_px}px, feather={feather_px}px)..."
             )
-            blended_hi = blend_warped_with_diffusion(
+            blended_hi = blend_warped_with_inpaint(
                 cond_hi_fp16,
                 mask_hi_fp16,
                 final_gen,
@@ -1089,7 +1234,7 @@ class TrajCrafter:
             print(f"==> [Stabilize] High-res blended output saved to: {blended_path}")
 
         # Clean up large temporary chunk tensor caches after final video is safely written
-        if not getattr(opts, "keep_chunks", False) and chunk_dir.is_dir():
+        if not keep_intermediate and chunk_dir.is_dir():
             shutil.rmtree(chunk_dir, ignore_errors=True)
             print(f"==> [Stabilize] Cleaned temporary chunk cache: {chunk_dir}")
 
