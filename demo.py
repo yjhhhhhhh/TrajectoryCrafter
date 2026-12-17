@@ -25,6 +25,7 @@ from models.stabilize_utils import (
     match_color_and_luminance,
     mux_source_audio,
     pad_chunk_to_cogvideo_length,
+    prefill_micro_pinholes,
     probe_video_fps,
     scale_intrinsics,
 )
@@ -714,6 +715,14 @@ class TrajCrafter:
 
         proc_w = int(opts.proc_width or (576 if is_portrait else 1024))
         proc_h = int(opts.proc_height or (1024 if is_portrait else 576))
+        out_max_res = int(getattr(opts, "out_max_res", 1280) or 0)
+        if out_max_res > 0 and max(orig_w, orig_h) > max(proc_w, proc_h):
+            target_long = min(out_max_res, max(orig_w, orig_h))
+            hd_scale = float(target_long) / float(max(orig_w, orig_h))
+            warp_w = max(64, int(round(orig_w * hd_scale / 8.0)) * 8)
+            warp_h = max(64, int(round(orig_h * hd_scale / 8.0)) * 8)
+        else:
+            warp_w, warp_h = proc_w, proc_h
         if opts.sample_size is not None:
             sample_h, sample_w = int(opts.sample_size[0]), int(opts.sample_size[1])
         else:
@@ -733,12 +742,16 @@ class TrajCrafter:
                 f"Unsupported --inpaint_backend: {inpaint_backend!r}. Use 'propainter' or 'diffusion'."
             )
         crop_ratio = float(getattr(opts, "crop_ratio", 0.0))
+        fg_protect = not bool(getattr(opts, "no_fg_protect", False))
+        fg_depth_gap = float(getattr(opts, "fg_depth_gap", 0.18))
+        do_prefill = not bool(getattr(opts, "no_prefill_pinholes", False))
 
         print(
             f"==> [Stabilize] backend={inpaint_backend}, frames={n_frames} [{start}..{end - 1}] "
             f"(filled_missing={len(pose_data.filled_missing_indices)}), "
-            f"stab_type={opts.stab_type}, proc={proc_w}x{proc_h}, "
-            f"sample={sample_w}x{sample_h}, crop_ratio={crop_ratio:.3f}"
+            f"stab_type={opts.stab_type}, depth_res={proc_w}x{proc_h}, warp_res={warp_w}x{warp_h}, "
+            f"sample={sample_w}x{sample_h}, crop_ratio={crop_ratio:.3f}, "
+            f"fg_protect={fg_protect} (gap={fg_depth_gap:.2f}), prefill_pinholes={do_prefill}"
         )
 
         # 1. Load frames strictly aligned to COLMAP + stabilized trajectory order
@@ -797,17 +810,21 @@ class TrajCrafter:
             print("==> [Stabilize] ProPainter backend selected: skipping BLIP-2 and 5B diffusion models.")
 
         # 3. Depth estimation via DepthCrafter (staged loading & immediate release)
-        depth_win = min(int(opts.window_size), 64) if opts.low_gpu_memory_mode else int(opts.window_size)
+        depth_win = min(int(opts.window_size), 48) if opts.low_gpu_memory_mode else int(opts.window_size)
         depth_ov = min(int(opts.overlap), max(4, depth_win // 4))
+        vae_chunk = int(getattr(opts, "depth_vae_chunk_size", 0) or 0)
+        if vae_chunk <= 0:
+            vae_chunk = 2 if opts.low_gpu_memory_mode else 4
         print(
             f"==> [Stabilize] Running DepthCrafter on {n_frames} frames "
-            f"(window_size={depth_win}, overlap={depth_ov})..."
+            f"(window_size={depth_win}, overlap={depth_ov}, vae_chunk={vae_chunk})..."
         )
         self.depth_estimater = DepthCrafterDemo(
             unet_path=opts.unet_path,
             pre_train_path=opts.pre_train_path,
             cpu_offload=opts.cpu_offload,
             device=opts.device,
+            vae_chunk_size=vae_chunk,
         )
         raw_disp = self.depth_estimater.infer(
             frames_np,
@@ -818,13 +835,14 @@ class TrajCrafter:
             window_size=depth_win,
             overlap=depth_ov,
             return_raw_disp=True,
+            decode_chunk_size=vae_chunk,
         ).cpu()
         del self.depth_estimater
         self.depth_estimater = None
         gc.collect()
         torch.cuda.empty_cache()
 
-        # 4. Align DepthCrafter disparity to COLMAP sparse 3D scale (6dof) or standard inversion (rotation_only)
+        # 4. Align DepthCrafter disparity to COLMAP sparse 3D scale (per-frame smooth IRLS in 6dof)
         sparse_slice = (
             pose_data.sparse_obs[start:end] if pose_data.sparse_obs is not None else None
         )
@@ -837,6 +855,11 @@ class TrajCrafter:
                 min_depth=max(float(opts.near), 0.05),
                 max_depth=min(float(opts.far), 500.0),
             )
+            print(
+                f"==> [Stabilize] Depth alignment: per_frame={align_stats.get('per_frame_aligned', False)}, "
+                f"median_rel_err={align_stats.get('median_rel_depth_error', -1):.3f} "
+                f"(global={align_stats.get('global_median_rel_depth_error', -1):.3f})"
+            )
         else:
             d = raw_disp.clone() * 3900.0
             d[d < 1e-5] = 1e-5
@@ -848,47 +871,112 @@ class TrajCrafter:
         )
         del raw_disp
 
-        # 5. Forward point-cloud warping along stabilized camera trajectory (keep large arrays on CPU)
+        # 5. Forward point-cloud warping along stabilized camera trajectory at HD warp resolution
+        #    Stores compact uint8 RGB + float16 mask/depth on CPU to keep host RAM low even at 1080p.
         pose_s_cpu = pose_data.pose_s[start:end].float()
         pose_t_cpu = pose_data.pose_t[start:end].float()
-        K_proc_cpu = torch.from_numpy(
+        K_warp_cpu = torch.from_numpy(
             scale_intrinsics(
-                pose_data.K_orig[start:end], orig_w, orig_h, proc_w, proc_h
+                pose_data.K_orig[start:end], orig_w, orig_h, warp_w, warp_h
             )
         )
 
-        warped_list: list[torch.Tensor] = []
-        mask_list: list[torch.Tensor] = []
-        for i in tqdm(range(n_frames), desc="Forward warping stabilized poses"):
-            f_i = (
-                torch.from_numpy(frames_np[i : i + 1])
-                .permute(0, 3, 1, 2)
-                .to(opts.device)
-                * 2.0
-                - 1.0
-            )
-            d_i = depths_cpu[i : i + 1].to(opts.device)
+        need_hd_reload = (warp_w, warp_h) != (proc_w, proc_h)
+        if need_hd_reload:
+            del frames_np
+            frames_np = None
+            gc.collect()
+
+        frames_u8 = torch.empty((n_frames, 3, warp_h, warp_w), dtype=torch.uint8)
+        cond_u8 = torch.empty((n_frames, 3, warp_h, warp_w), dtype=torch.uint8)
+        mask_f16 = torch.empty((n_frames, 1, warp_h, warp_w), dtype=torch.float16)
+        wdepth_f16 = torch.empty((n_frames, 1, warp_h, warp_w), dtype=torch.float16)
+
+        # Blind 5x5 clean_points destroys fine foreground faces/glass; skip it whenever
+        # depth-aware foreground protection or micro-pinhole prefilling is enabled.
+        use_blind_clean = bool(opts.mask) and (not fg_protect) and (not do_prefill)
+
+        for i in tqdm(range(n_frames), desc=f"Forward warping ({warp_w}x{warp_h})"):
+            if need_hd_reload:
+                im_path = pose_data.image_dir / names[i]
+                with Image.open(im_path) as im:
+                    im_rgb = im.convert("RGB")
+                    if im_rgb.size != (warp_w, warp_h):
+                        im_rgb = im_rgb.resize((warp_w, warp_h), Image.Resampling.LANCZOS)
+                    arr_u8 = np.asarray(im_rgb, dtype=np.uint8)
+                src_chw_u8 = torch.from_numpy(arr_u8.copy()).permute(2, 0, 1)
+                frames_u8[i] = src_chw_u8
+                f_i = src_chw_u8.unsqueeze(0).to(opts.device, dtype=torch.float32) / 127.5 - 1.0
+                d_i = F.interpolate(
+                    depths_cpu[i : i + 1].to(opts.device, dtype=torch.float32),
+                    size=(warp_h, warp_w),
+                    mode="bilinear",
+                    align_corners=False,
+                )
+            else:
+                assert frames_np is not None
+                arr_f = frames_np[i]
+                src_chw_u8 = torch.from_numpy(
+                    np.clip(arr_f * 255.0 + 0.5, 0.0, 255.0).astype(np.uint8)
+                ).permute(2, 0, 1)
+                frames_u8[i] = src_chw_u8
+                f_i = (
+                    torch.from_numpy(arr_f).permute(2, 0, 1).unsqueeze(0).to(opts.device) * 2.0
+                    - 1.0
+                )
+                d_i = depths_cpu[i : i + 1].to(opts.device)
+
             ps_i = pose_s_cpu[i : i + 1].to(opts.device)
             pt_i = pose_t_cpu[i : i + 1].to(opts.device)
-            k_i = K_proc_cpu[i : i + 1].to(opts.device)
-            w_frame, w_mask, _, _ = self.funwarp.forward_warp(
-                f_i, None, d_i, ps_i, pt_i, k_i, None, opts.mask, twice=False
+            k_i = K_warp_cpu[i : i + 1].to(opts.device)
+            w_frame, w_mask, w_depth, _ = self.funwarp.forward_warp(
+                f_i,
+                None,
+                d_i,
+                ps_i,
+                pt_i,
+                k_i,
+                None,
+                mask=use_blind_clean,
+                twice=False,
+                return_depth=True,
             )
-            warped_list.append(w_frame.detach().cpu())
-            mask_list.append(w_mask.detach().cpu())
+            cond_u8[i] = (
+                ((w_frame[0] + 1.0) * 127.5 + 0.5).clamp(0.0, 255.0).to(torch.uint8).cpu()
+            )
+            mask_f16[i] = w_mask[0].detach().cpu().to(torch.float16)
+            assert w_depth is not None
+            wdepth_f16[i] = w_depth[0].detach().cpu().to(torch.float16)
 
-        del depths_cpu, pose_s_cpu, pose_t_cpu, K_proc_cpu
+        del depths_cpu, pose_s_cpu, pose_t_cpu, K_warp_cpu
+        if frames_np is not None:
+            del frames_np
         gc.collect()
         torch.cuda.empty_cache()
 
-        cond_video_cpu = (torch.cat(warped_list, dim=0) + 1.0) / 2.0  # [N, 3, H, W]
-        cond_masks_cpu = torch.cat(mask_list, dim=0)  # [N, 1, H, W], 1=valid, 0=hole
-        frames_cpu = torch.from_numpy(frames_np).permute(0, 3, 1, 2)  # [N, 3, H, W] in [0,1]
-        del warped_list, mask_list, frames_np
+        # 5b. Pre-fill isolated continuous-surface splatting micro-pinholes (e.g. oblique glass)
+        if do_prefill:
+            cond_u8, mask_f16, wdepth_f16, prefill_stats = prefill_micro_pinholes(
+                cond_u8,
+                mask_f16,
+                wdepth_f16,
+                max_radius=2,
+                max_rel_depth_gap=0.12,
+                border_margin=4,
+                passes=2,
+            )
+            print(
+                f"==> [Stabilize] Prefilled {prefill_stats['pinholes_filled_pixels']:,} isolated "
+                f"micro-pinhole px (hole ratio {prefill_stats['hole_ratio_before']*100:.2f}% -> "
+                f"{prefill_stats['hole_ratio_after']*100:.2f}%)"
+            )
+            (Path(opts.save_dir) / "prefill_stats.json").write_text(
+                json.dumps(prefill_stats, indent=2), encoding="utf-8"
+            )
 
-        # Optional mild center crop & rescale to shrink extreme border holes before inpainting
-        cond_video_cpu, cond_masks_cpu, crop_stats = center_crop_and_resize_video(
-            cond_video_cpu, cond_masks_cpu, crop_ratio=crop_ratio
+        # 5c. Optional mild center crop & rescale to shrink extreme border holes before inpainting
+        cond_u8, mask_f16, wdepth_f16, crop_stats = center_crop_and_resize_video(
+            cond_u8, mask_f16, crop_ratio=crop_ratio, warped_depth=wdepth_f16
         )
         if crop_ratio > 0.0:
             print(
@@ -910,23 +998,25 @@ class TrajCrafter:
         # ==================== ProPainter Pure Inpainting Backend ====================
         if inpaint_backend == "propainter":
             save_video(
-                frames_cpu.permute(0, 2, 3, 1),
+                frames_u8.permute(0, 2, 3, 1),
                 os.path.join(opts.save_dir, "input.mp4"),
                 fps=out_fps,
             )
             save_video(
-                cond_video_cpu.permute(0, 2, 3, 1),
+                cond_u8.permute(0, 2, 3, 1),
                 os.path.join(opts.save_dir, "render.mp4"),
                 fps=out_fps,
             )
+            mask_u8_viz = (mask_f16.float().clamp(0.0, 1.0) * 255.0).to(torch.uint8)
             save_video(
-                cond_masks_cpu.repeat(1, 3, 1, 1).permute(0, 2, 3, 1),
+                mask_u8_viz.repeat(1, 3, 1, 1).permute(0, 2, 3, 1),
                 os.path.join(opts.save_dir, "mask.mp4"),
                 fps=out_fps,
             )
-            hole_pct = float((1.0 - cond_masks_cpu).mean().item()) * 100.0
+            del mask_u8_viz
+            hole_pct = float((1.0 - mask_f16.float()).mean().item()) * 100.0
             print(
-                f"==> [Stabilize] Saved high-res input/render/mask.mp4 ({proc_w}x{proc_h}, "
+                f"==> [Stabilize] Saved HD input/render/mask.mp4 ({warp_w}x{warp_h}, "
                 f"avg hole ratio = {hole_pct:.2f}%)"
             )
 
@@ -934,10 +1024,13 @@ class TrajCrafter:
                 print("==> [Stabilize] --render_only enabled; stopping before ProPainter.")
                 return
 
-            frames_hi = frames_cpu.permute(1, 0, 2, 3).contiguous()  # [3, N, H, W]
-            cond_hi = cond_video_cpu.permute(1, 0, 2, 3).contiguous()
-            mask_hi = cond_masks_cpu.permute(1, 0, 2, 3).contiguous()
-            del frames_cpu, cond_video_cpu, cond_masks_cpu
+            frames_hi = frames_u8.permute(1, 0, 2, 3).contiguous()  # [3, N, H, W] uint8
+            cond_hi = cond_u8.permute(1, 0, 2, 3).contiguous()      # [3, N, H, W] uint8
+            mask_hi = mask_f16.permute(1, 0, 2, 3).contiguous()     # [1, N, H, W] float16
+            wdepth_hi = (
+                wdepth_f16.permute(1, 0, 2, 3).contiguous() if fg_protect else None
+            )
+            del frames_u8, cond_u8, mask_f16, wdepth_f16
             gc.collect()
             torch.cuda.empty_cache()
 
@@ -945,7 +1038,9 @@ class TrajCrafter:
             pp_cfg = ProPainterRunConfig(
                 propainter_root=Path(opts.propainter_root),
                 scale=float(opts.propainter_scale),
+                max_inpaint_res=max(proc_w, proc_h),
                 mask_dilate=int(opts.propainter_mask_dilate),
+                fg_depth_gap=fg_depth_gap,
                 subvideo_length=int(opts.propainter_subvideo_length),
                 neighbor_length=int(opts.propainter_neighbor_length),
                 ref_stride=int(opts.propainter_ref_stride),
@@ -961,6 +1056,7 @@ class TrajCrafter:
                 mask_hi,
                 work_dir=pp_work_dir,
                 cfg=pp_cfg,
+                warped_depth_highres=wdepth_hi,
             )
             pp_meta["crop_stats"] = crop_stats
             (Path(opts.save_dir) / "propainter_meta.json").write_text(
@@ -975,24 +1071,36 @@ class TrajCrafter:
                 if mux_source_audio(gen_path, opts.source_video, audio_out):
                     print(f"==> [Stabilize] Muxed original audio -> {audio_out}")
 
-            # High-res feathered paste-back (100% sharp original pixels outside holes)
+            # High-res foreground-protected feathered paste-back (100% sharp HD pixels outside holes)
             if do_blend:
-                dilate_px = int(getattr(opts, "blend_dilate_px", 4))
-                feather_px = int(getattr(opts, "blend_feather_px", 8))
+                dilate_px = int(getattr(opts, "blend_dilate_px", 1))
+                feather_px = int(getattr(opts, "blend_feather_px", 3))
                 print(
-                    f"==> [Stabilize] Compositing high-res mask-feathered ProPainter output "
-                    f"({proc_w}x{proc_h}, dilate={dilate_px}px, feather={feather_px}px)..."
+                    f"==> [Stabilize] Compositing HD foreground-protected output "
+                    f"({warp_w}x{warp_h}, dilate={dilate_px}px, feather={feather_px}px, "
+                    f"fg_protect={fg_protect})..."
                 )
                 blended_hi = blend_warped_with_inpaint(
                     cond_hi,
                     mask_hi,
                     pp_inpainted,
+                    warped_depth_highres=wdepth_hi,
                     dilate_px=dilate_px,
                     feather_px=feather_px,
+                    fg_depth_gap=fg_depth_gap,
                     match_color=False,
+                    out_dtype=torch.uint8,
                 )
             else:
-                blended_hi = pp_inpainted
+                blended_hi = (pp_inpainted.clamp(0.0, 1.0) * 255.0 + 0.5).to(torch.uint8)
+                if blended_hi.shape[-2:] != (warp_h, warp_w):
+                    blended_hi = F.interpolate(
+                        pp_inpainted.permute(1, 0, 2, 3),
+                        size=(warp_h, warp_w),
+                        mode="bicubic",
+                        align_corners=False,
+                    ).clamp(0.0, 1.0)
+                    blended_hi = (blended_hi.permute(1, 0, 2, 3) * 255.0 + 0.5).to(torch.uint8)
 
             blended_path = os.path.join(opts.save_dir, "gen_blended.mp4")
             save_video(blended_hi.permute(1, 2, 3, 0), blended_path, fps=out_fps)
@@ -1001,45 +1109,58 @@ class TrajCrafter:
                 if mux_source_audio(blended_path, opts.source_video, blended_audio):
                     print(f"==> [Stabilize] Muxed original audio -> {blended_audio}")
 
-            # High-res side-by-side comparison video: original uncropped input vs blended output
-            interval_hi = torch.ones((3, n_frames, proc_h, 24), dtype=torch.float32)
-            viz_hi = torch.cat((frames_hi.float(), interval_hi, blended_hi), dim=3)
+            # HD side-by-side comparison video (uint8 to keep RAM low at 720p/1080p)
+            interval_hi = torch.full((3, n_frames, warp_h, 24), 255, dtype=torch.uint8)
+            viz_hi = torch.cat((frames_hi, interval_hi, blended_hi), dim=3)
             save_video(
                 viz_hi.permute(1, 2, 3, 0),
                 os.path.join(opts.save_dir, "viz_blended.mp4"),
                 fps=out_fps,
             )
-            del frames_hi, cond_hi, mask_hi, pp_inpainted, blended_hi, viz_hi
+            del frames_hi, cond_hi, mask_hi, wdepth_hi, pp_inpainted, blended_hi, viz_hi
 
             if not keep_intermediate and pp_work_dir.is_dir():
                 shutil.rmtree(pp_work_dir, ignore_errors=True)
                 print(f"==> [Stabilize] Cleaned temporary ProPainter workspace: {pp_work_dir}")
 
             print(
-                f"==> [Stabilize] ProPainter completed! High-res blended video: {blended_path}"
+                f"==> [Stabilize] ProPainter completed! HD blended video: {blended_path}"
             )
             return
 
         # ==================== Legacy 5B Diffusion Backend (100% compatible) ====================
         if do_blend and not opts.render_only:
-            # Keep compact float16 high-res copies on CPU for final mask-feathered compositing
-            frames_hi_fp16 = frames_cpu.permute(1, 0, 2, 3).to(torch.float16).contiguous()
-            cond_hi_fp16 = cond_video_cpu.permute(1, 0, 2, 3).to(torch.float16).contiguous()
-            mask_hi_fp16 = cond_masks_cpu.permute(1, 0, 2, 3).to(torch.float16).contiguous()
+            frames_hi_u8 = frames_u8.permute(1, 0, 2, 3).contiguous()
+            cond_hi_u8 = cond_u8.permute(1, 0, 2, 3).contiguous()
+            mask_hi_f16 = mask_f16.permute(1, 0, 2, 3).contiguous()
+            wdepth_hi_f16 = (
+                wdepth_f16.permute(1, 0, 2, 3).contiguous() if fg_protect else None
+            )
         else:
-            frames_hi_fp16 = cond_hi_fp16 = mask_hi_fp16 = None
+            frames_hi_u8 = cond_hi_u8 = mask_hi_f16 = wdepth_hi_f16 = None
 
-        # Resize to diffusion resolution
-        frames_rs = F.interpolate(
-            frames_cpu, size=(sample_h, sample_w), mode="bilinear", align_corners=False
-        )
-        cond_rs = F.interpolate(
-            cond_video_cpu, size=(sample_h, sample_w), mode="bilinear", align_corners=False
-        )
-        mask_rs = F.interpolate(
-            cond_masks_cpu, size=(sample_h, sample_w), mode="nearest"
-        )
-        del frames_cpu, cond_video_cpu, cond_masks_cpu
+        # Resize to diffusion resolution in mini-batches
+        frames_rs = torch.empty((n_frames, 3, sample_h, sample_w), dtype=torch.float32)
+        cond_rs = torch.empty((n_frames, 3, sample_h, sample_w), dtype=torch.float32)
+        mask_rs = torch.empty((n_frames, 1, sample_h, sample_w), dtype=torch.float32)
+        for s in range(0, n_frames, 32):
+            e = min(s + 32, n_frames)
+            frames_rs[s:e] = F.interpolate(
+                frames_u8[s:e].float() / 255.0,
+                size=(sample_h, sample_w),
+                mode="bilinear",
+                align_corners=False,
+            )
+            cond_rs[s:e] = F.interpolate(
+                cond_u8[s:e].float() / 255.0,
+                size=(sample_h, sample_w),
+                mode="bilinear",
+                align_corners=False,
+            )
+            mask_rs[s:e] = F.interpolate(
+                mask_f16[s:e].float(), size=(sample_h, sample_w), mode="nearest"
+            )
+        del frames_u8, cond_u8, mask_f16, wdepth_f16
 
         save_video(
             frames_rs.permute(0, 2, 3, 1),
@@ -1197,21 +1318,25 @@ class TrajCrafter:
             fps=out_fps,
         )
 
-        # High-resolution mask-feathered composite (keeps sharp projected pixels, fills only holes with diffusion)
-        if do_blend and cond_hi_fp16 is not None and mask_hi_fp16 is not None and frames_hi_fp16 is not None:
-            dilate_px = int(getattr(opts, "blend_dilate_px", 4))
-            feather_px = int(getattr(opts, "blend_feather_px", 8))
+        # High-resolution foreground-protected composite (keeps sharp HD pixels, fills only holes)
+        if do_blend and cond_hi_u8 is not None and mask_hi_f16 is not None and frames_hi_u8 is not None:
+            dilate_px = int(getattr(opts, "blend_dilate_px", 1))
+            feather_px = int(getattr(opts, "blend_feather_px", 3))
             print(
-                f"==> [Stabilize] Compositing high-res mask-feathered output "
-                f"({proc_w}x{proc_h}, dilate={dilate_px}px, feather={feather_px}px)..."
+                f"==> [Stabilize] Compositing HD foreground-protected output "
+                f"({warp_w}x{warp_h}, dilate={dilate_px}px, feather={feather_px}px, "
+                f"fg_protect={fg_protect})..."
             )
             blended_hi = blend_warped_with_inpaint(
-                cond_hi_fp16,
-                mask_hi_fp16,
+                cond_hi_u8,
+                mask_hi_f16,
                 final_gen,
+                warped_depth_highres=wdepth_hi_f16,
                 dilate_px=dilate_px,
                 feather_px=feather_px,
+                fg_depth_gap=fg_depth_gap,
                 match_color=do_color_match,
+                out_dtype=torch.uint8,
             )
             blended_path = os.path.join(opts.save_dir, "gen_blended.mp4")
             save_video(blended_hi.permute(1, 2, 3, 0), blended_path, fps=out_fps)
@@ -1221,17 +1346,16 @@ class TrajCrafter:
                 if mux_source_audio(blended_path, opts.source_video, blended_audio):
                     print(f"==> [Stabilize] Muxed original audio -> {blended_audio}")
 
-            # High-res side-by-side comparison video
-            left_hi = frames_hi_fp16.float()
-            interval_hi = torch.ones((3, n_frames, proc_h, 24), dtype=torch.float32)
-            viz_hi = torch.cat((left_hi, interval_hi, blended_hi), dim=3)
+            # HD side-by-side comparison video
+            interval_hi = torch.full((3, n_frames, warp_h, 24), 255, dtype=torch.uint8)
+            viz_hi = torch.cat((frames_hi_u8, interval_hi, blended_hi), dim=3)
             save_video(
                 viz_hi.permute(1, 2, 3, 0),
                 os.path.join(opts.save_dir, "viz_blended.mp4"),
                 fps=out_fps,
             )
-            del blended_hi, left_hi, viz_hi, frames_hi_fp16, cond_hi_fp16, mask_hi_fp16
-            print(f"==> [Stabilize] High-res blended output saved to: {blended_path}")
+            del blended_hi, viz_hi, frames_hi_u8, cond_hi_u8, mask_hi_f16, wdepth_hi_f16
+            print(f"==> [Stabilize] HD blended output saved to: {blended_path}")
 
         # Clean up large temporary chunk tensor caches after final video is safely written
         if not keep_intermediate and chunk_dir.is_dir():

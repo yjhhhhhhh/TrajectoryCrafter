@@ -290,14 +290,44 @@ def get_parser():
     parser.add_argument(
         '--blend_dilate_px',
         type=int,
-        default=4,
-        help='Hole dilation radius (px at proc resolution) before mask-feathered blending into gen_blended.mp4',
+        default=1,
+        help='Background-only hole dilation radius (px) before mask-feathered blending into gen_blended.mp4 (default: 1)',
     )
     parser.add_argument(
         '--blend_feather_px',
         type=int,
-        default=8,
-        help='Outward Gaussian feather radius (px at proc resolution) for seamless mask blending',
+        default=3,
+        help='Outward Gaussian feather radius (px) into background side for seamless mask blending (default: 3)',
+    )
+    parser.add_argument(
+        '--out_max_res',
+        type=int,
+        default=1280,
+        help='Max output/warp long edge in stabilize mode (e.g. 1280=720p, 1920=1080p, 0=match proc_width/height)',
+    )
+    parser.add_argument(
+        '--fg_depth_gap',
+        type=float,
+        default=0.18,
+        help='Relative depth gap to protect closer foreground objects from hole dilation/feathering (default: 0.18)',
+    )
+    parser.add_argument(
+        '--no_fg_protect',
+        action='store_true',
+        default=False,
+        help='Disable depth-gated foreground contour protection during mask dilation and blending',
+    )
+    parser.add_argument(
+        '--no_prefill_pinholes',
+        action='store_true',
+        default=False,
+        help='Disable continuous-surface isolated micro-pinhole prefilling after 3D warping',
+    )
+    parser.add_argument(
+        '--depth_vae_chunk_size',
+        type=int,
+        default=0,
+        help='Override DepthCrafter VAE encode/decode frame chunk size (0 = auto 2 in low VRAM else 4)',
     )
     parser.add_argument(
         '--no_blend',
@@ -328,13 +358,13 @@ def get_parser():
         '--propainter_scale',
         type=float,
         default=1.0,
-        help='Initial ProPainter processing resolution scale relative to proc_width x proc_height (default: 1.0)',
+        help='Initial ProPainter processing resolution scale relative to inpaint base resolution (default: 1.0)',
     )
     parser.add_argument(
         '--propainter_mask_dilate',
         type=int,
-        default=4,
-        help='Binary hole mask dilation radius (px) before sending to ProPainter (default: 4)',
+        default=2,
+        help='Depth-safe binary hole mask dilation radius (px) before sending to ProPainter (default: 2)',
     )
     parser.add_argument(
         '--propainter_subvideo_length',

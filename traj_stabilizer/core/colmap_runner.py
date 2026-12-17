@@ -5,6 +5,8 @@ import os
 import shutil
 import struct
 import subprocess
+import sys
+from collections import deque
 from pathlib import Path
 
 log = logging.getLogger(__name__)
@@ -23,16 +25,58 @@ class SfMError(RuntimeError):
     """Raised when COLMAP / GLOMAP fails."""
 
 
-def _run(cmd: list[str]) -> str:
+def _run(cmd: list[str], *, stream_output: bool = True) -> str:
     log.info("Running: %s", " ".join(cmd))
-    proc = subprocess.run(
-        cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True
-    )
-    if proc.returncode != 0:
-        raise SfMError(
-            f"SfM command failed ({proc.returncode}):\n{' '.join(cmd)}\n{proc.stdout}"
+    if not stream_output:
+        proc = subprocess.run(
+            cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, errors="replace"
         )
-    return proc.stdout
+        if proc.returncode != 0:
+            raise SfMError(
+                f"SfM command failed ({proc.returncode}):\n{' '.join(cmd)}\n{proc.stdout}"
+            )
+        return proc.stdout
+
+    sys.stdout.flush()
+    sys.stderr.flush()
+    proc = subprocess.Popen(
+        cmd,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+        text=True,
+        bufsize=1,
+        errors="replace",
+    )
+    all_lines: list[str] = []
+    tail_lines: deque[str] = deque(maxlen=200)
+    try:
+        assert proc.stdout is not None
+        for line in proc.stdout:
+            all_lines.append(line)
+            tail_lines.append(line)
+            sys.stdout.write(line)
+            sys.stdout.flush()
+        returncode = proc.wait()
+    except KeyboardInterrupt:
+        log.warning("Interrupted by user; terminating SfM subprocess (pid=%d)...", proc.pid)
+        proc.terminate()
+        try:
+            proc.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+            proc.wait()
+        raise
+    finally:
+        if proc.stdout is not None:
+            proc.stdout.close()
+
+    if returncode != 0:
+        tail = "".join(tail_lines)
+        raise SfMError(
+            f"SfM command failed ({returncode}):\n{' '.join(cmd)}\n"
+            f"--- Last {len(tail_lines)} lines of output ---\n{tail}"
+        )
+    return "".join(all_lines)
 
 
 def _help_text(cmd: list[str]) -> str:
@@ -149,6 +193,7 @@ def run_colmap_sfm(
     overwrite: bool = True,
     convert_to_txt: bool = False,
     undistort: bool = True,
+    stream_output: bool = True,
 ) -> tuple[Path, Path]:
     """Run COLMAP/GLOMAP SfM on extracted video frames.
 
@@ -235,7 +280,7 @@ def run_colmap_sfm(
     if mask_dir is not None:
         feature_cmd += ["--ImageReader.mask_path", str(mask_dir)]
     feature_cmd += feature_gpu_opt
-    _run(feature_cmd)
+    _run(feature_cmd, stream_output=stream_output)
 
     if matcher == "sequential":
         _run(
@@ -247,7 +292,8 @@ def run_colmap_sfm(
                 *match_gpu_opt,
                 "--SequentialMatching.overlap",
                 str(sequential_overlap),
-            ]
+            ],
+            stream_output=stream_output,
         )
     else:
         _run(
@@ -257,7 +303,8 @@ def run_colmap_sfm(
                 "--database_path",
                 str(db),
                 *match_gpu_opt,
-            ]
+            ],
+            stream_output=stream_output,
         )
 
     if backend == "glomap":
@@ -280,7 +327,8 @@ def run_colmap_sfm(
                 "--output_path",
                 str(sparse),
                 *glomap_gpu_opt,
-            ]
+            ],
+            stream_output=stream_output,
         )
     elif backend == "colmap-global":
         gm_help = _help_text([colmap_bin, "global_mapper", "-h"])
@@ -301,7 +349,8 @@ def run_colmap_sfm(
                 "--output_path",
                 str(sparse),
                 *gm_gpu_opt,
-            ]
+            ],
+            stream_output=stream_output,
         )
     else:
         _run(
@@ -314,7 +363,8 @@ def run_colmap_sfm(
                 str(image_dir),
                 "--output_path",
                 str(sparse),
-            ]
+            ],
+            stream_output=stream_output,
         )
 
     total_input_images = sum(1 for p in image_dir.iterdir() if p.is_file())
@@ -334,7 +384,8 @@ def run_colmap_sfm(
                 str(sparse_txt),
                 "--output_type",
                 "TXT",
-            ]
+            ],
+            stream_output=stream_output,
         )
 
     if not undistort:
@@ -352,6 +403,7 @@ def run_colmap_sfm(
             str(dense),
             "--output_type",
             "COLMAP",
-        ]
+        ],
+        stream_output=stream_output,
     )
     return dense / "sparse", dense / "images"

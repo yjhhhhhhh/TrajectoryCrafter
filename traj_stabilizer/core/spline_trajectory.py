@@ -1001,7 +1001,29 @@ class SplineTrajectoryFitter:
             )
         return start
 
-    def _validate_counts(self, n: int, stationary_start: int | None) -> None:
+    def _resolve_control_count(
+        self,
+        base_count: int,
+        frames_per_control: float,
+        sample_count: int,
+    ) -> int:
+        degree = int(self.config.degree)
+        if float(frames_per_control) > 0.0:
+            adaptive = int(round(float(sample_count) / float(frames_per_control))) + 1
+            lo = max(int(self.config.min_control_points), degree + 1)
+            hi = min(int(self.config.max_control_points), int(sample_count))
+            if lo > hi:
+                return max(degree + 1, min(int(sample_count), lo))
+            return max(lo, min(hi, adaptive))
+        return int(base_count)
+
+    def _validate_counts(
+        self,
+        n: int,
+        stationary_start: int | None,
+        pos_ctrl_count: int,
+        rot_ctrl_count: int,
+    ) -> None:
         degree = int(self.config.degree)
         stationary = self.config.stationary
         position_samples = (
@@ -1017,12 +1039,12 @@ class SplineTrajectoryFitter:
         for name, count, sample_count in (
             (
                 "position_control_points",
-                self.config.position_control_points,
+                pos_ctrl_count,
                 position_samples,
             ),
             (
                 "rotation_control_points",
-                self.config.rotation_control_points,
+                rot_ctrl_count,
                 rotation_samples,
             ),
         ):
@@ -1036,16 +1058,12 @@ class SplineTrajectoryFitter:
 
         if stationary_start is not None:
             end_count = _stationary_end_control_count(self.config)
-            if bool(stationary.hold_position) and end_count > int(
-                self.config.position_control_points
-            ):
+            if bool(stationary.hold_position) and end_count > int(pos_ctrl_count):
                 raise ValueError(
                     "The stationary endpoint constraints require more position "
                     "controls than are available."
                 )
-            if bool(stationary.hold_rotation) and end_count > int(
-                self.config.rotation_control_points
-            ):
+            if bool(stationary.hold_rotation) and end_count > int(rot_ctrl_count):
                 raise ValueError(
                     "The stationary endpoint constraints require more rotation "
                     "controls than are available."
@@ -1136,7 +1154,11 @@ class SplineTrajectoryFitter:
                 self.config,
             ).to(self.device)
         else:
-            rotation_control_count = int(self.config.rotation_control_points)
+            rotation_control_count = self._resolve_control_count(
+                int(self.config.rotation_control_points),
+                float(self.config.frames_per_rotation_control),
+                n,
+            )
             if rotation_control_count < degree + 1 or rotation_control_count > n:
                 raise ValueError(
                     "rotation_control_points must satisfy "
@@ -1261,6 +1283,23 @@ class SplineTrajectoryFitter:
                 + float(self.config.rotation_smooth_weight)
                 * smooth_terms["rotation_control_smooth"]
             )
+            if (
+                bool(rotation_moving_mask.any())
+                and float(self.config.max_rotation_dev_deg) > 0.0
+                and float(self.config.rotation_dev_penalty_weight) > 0.0
+            ):
+                max_rot_rad = math.radians(float(self.config.max_rotation_dev_deg))
+                rot_excess = torch.relu(rotation_error - max_rot_rad)
+                loss = loss + float(self.config.rotation_dev_penalty_weight) * rot_excess.square().mean()
+            if (
+                bool(position_moving_mask.any())
+                and float(self.config.max_position_dev_ratio) > 0.0
+                and float(self.config.position_dev_penalty_weight) > 0.0
+            ):
+                pos_excess = torch.relu(
+                    position_residual - float(self.config.max_position_dev_ratio)
+                )
+                loss = loss + float(self.config.position_dev_penalty_weight) * pos_excess.square().mean()
             if not bool(self.config.fix_endpoints):
                 loss = loss + float(self.config.endpoint_weight) * endpoint
 
@@ -1427,8 +1466,6 @@ class SplineTrajectoryFitter:
             return self._fit_auto_segmented(c2w_input)
 
         stationary_start = self._stationary_start(n)
-        self._validate_counts(n, stationary_start)
-
         degree = int(self.config.degree)
         stationary = self.config.stationary
         hold_position = stationary_start is not None and bool(stationary.hold_position)
@@ -1436,15 +1473,27 @@ class SplineTrajectoryFitter:
         position_frame_count = stationary_start + 1 if hold_position else n
         rotation_frame_count = stationary_start + 1 if hold_rotation else n
 
+        pos_ctrl_count = self._resolve_control_count(
+            int(self.config.position_control_points),
+            float(self.config.frames_per_position_control),
+            position_frame_count,
+        )
+        rot_ctrl_count = self._resolve_control_count(
+            int(self.config.rotation_control_points),
+            float(self.config.frames_per_rotation_control),
+            rotation_frame_count,
+        )
+        self._validate_counts(n, stationary_start, pos_ctrl_count, rot_ctrl_count)
+
         basis_pos = self._basis(
             position_frame_count,
-            int(self.config.position_control_points),
+            pos_ctrl_count,
             degree,
             self.device,
         )
         basis_rot = self._basis(
             rotation_frame_count,
-            int(self.config.rotation_control_points),
+            rot_ctrl_count,
             degree,
             self.device,
         )
@@ -1736,6 +1785,29 @@ class SplineTrajectoryFitter:
                 + float(self.config.rotation_smooth_weight)
                 * smooth_terms["rotation_control_smooth"]
             )
+            if (
+                float(self.config.max_rotation_dev_deg) > 0.0
+                and float(self.config.rotation_dev_penalty_weight) > 0.0
+            ):
+                max_rot_rad = math.radians(float(self.config.max_rotation_dev_deg))
+                rot_excess = torch.relu(rotation_error - max_rot_rad)
+                loss = (
+                    loss
+                    + float(self.config.rotation_dev_penalty_weight)
+                    * rot_excess.square().mean()
+                )
+            if (
+                float(self.config.max_position_dev_ratio) > 0.0
+                and float(self.config.position_dev_penalty_weight) > 0.0
+            ):
+                pos_excess = torch.relu(
+                    position_residual - float(self.config.max_position_dev_ratio)
+                )
+                loss = (
+                    loss
+                    + float(self.config.position_dev_penalty_weight)
+                    * pos_excess.square().mean()
+                )
             if not bool(self.config.fix_endpoints):
                 loss = loss + float(self.config.endpoint_weight) * endpoint
 
@@ -1799,8 +1871,10 @@ class SplineTrajectoryFitter:
             losses.append(final_row)
 
         log.info(
-            "Spline fit diagnostics: position RMS=%.6g, max=%.6g, "
+            "Spline fit diagnostics (pos_ctrl=%d, rot_ctrl=%d): position RMS=%.6g, max=%.6g, "
             "rotation RMS=%.4f deg, max=%.4f deg",
+            pos_ctrl_count,
+            rot_ctrl_count,
             diagnostics.position_rms,
             diagnostics.position_max,
             diagnostics.rotation_rms_deg,
@@ -1826,4 +1900,10 @@ class SplineTrajectoryFitter:
         return TrajectoryOptimizationResult(
             c2w=c2w_final.detach().cpu().numpy().astype(np.float32),
             losses=losses,
+            metadata={
+                "resolved_position_control_points": int(pos_ctrl_count),
+                "resolved_rotation_control_points": int(rot_ctrl_count),
+                "max_rotation_dev_deg": float(self.config.max_rotation_dev_deg),
+                "max_position_dev_ratio": float(self.config.max_position_dev_ratio),
+            },
         )

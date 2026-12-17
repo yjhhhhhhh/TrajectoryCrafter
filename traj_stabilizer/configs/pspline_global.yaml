@@ -1,18 +1,29 @@
-# Global cubic P-spline (no segmentation): 12 position & 12 rotation controls
-# with strong second-difference penalties tuned to remove handheld/walking jitter
-# while preserving smooth intentional turns.
+# Adaptive FoV-aware global cubic P-spline:
+# - Control point count scales automatically with video duration (~1 control per 18 frames)
+#   so long clips never over-flatten intentional turns or swing 10-15% outside the FOV.
+# - Strong orientation smoothing + gentler translation smoothing eliminates handheld shake
+#   while minimizing 6DoF close-foreground parallax tearing.
+# - Soft max-deviation hinge bounds keep border holes compact and clean.
 method: spline
 
 spline:
   degree: 3
   iterations: 1600
   learning_rate: 0.015
-  position_control_points: 12
-  rotation_control_points: 12
+  position_control_points: 16
+  rotation_control_points: 16
+  frames_per_position_control: 18.0
+  frames_per_rotation_control: 18.0
+  min_control_points: 8
+  max_control_points: 64
   position_fit_weight: 1.0
   rotation_fit_weight: 1.0
-  position_smooth_weight: 0.5
-  rotation_smooth_weight: 2.0
+  position_smooth_weight: 0.15
+  rotation_smooth_weight: 1.2
+  max_rotation_dev_deg: 2.5
+  rotation_dev_penalty_weight: 120.0
+  max_position_dev_ratio: 0.012
+  position_dev_penalty_weight: 40.0
   fix_endpoints: true
   endpoint_weight: 100.0
   separate_height: false

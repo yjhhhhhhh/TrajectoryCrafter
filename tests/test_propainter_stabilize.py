@@ -42,9 +42,12 @@ from models.propainter_runner import (
     valid_mask_to_propainter_masks,
 )
 from models.stabilize_utils import (
+    align_disparity_to_colmap,
     blend_warped_with_diffusion,
     blend_warped_with_inpaint,
     center_crop_and_resize_video,
+    compute_foreground_protection_mask,
+    prefill_micro_pinholes,
 )
 
 
@@ -452,8 +455,13 @@ class TestProPainterStabilize(unittest.TestCase):
         for rel in (
             "models/propainter_runner.py",
             "models/stabilize_utils.py",
+            "models/utils.py",
+            "models/infer.py",
             "demo.py",
             "inference.py",
+            "traj_stabilizer/core/colmap_runner.py",
+            "traj_stabilizer/core/config.py",
+            "traj_stabilizer/core/spline_trajectory.py",
         ):
             py_compile.compile(str(REPO_ROOT / rel), doraise=True)
 
@@ -471,12 +479,19 @@ class TestProPainterStabilize(unittest.TestCase):
             defaults = parser.parse_args([])
             self.assertEqual(defaults.inpaint_backend, "propainter")
             self.assertAlmostEqual(defaults.crop_ratio, 0.0)
+            self.assertEqual(defaults.out_max_res, 1280)
+            self.assertAlmostEqual(defaults.fg_depth_gap, 0.18)
+            self.assertFalse(defaults.no_fg_protect)
+            self.assertFalse(defaults.no_prefill_pinholes)
+            self.assertEqual(defaults.depth_vae_chunk_size, 0)
+            self.assertEqual(defaults.blend_dilate_px, 1)
+            self.assertEqual(defaults.blend_feather_px, 3)
             self.assertEqual(
                 defaults.propainter_root,
                 "/Data/yanjiahui/datasets/TrajectoryCrafter/ProPainter",
             )
             self.assertAlmostEqual(defaults.propainter_scale, 1.0)
-            self.assertEqual(defaults.propainter_mask_dilate, 4)
+            self.assertEqual(defaults.propainter_mask_dilate, 2)
             self.assertEqual(defaults.propainter_subvideo_length, 40)
             self.assertEqual(defaults.propainter_neighbor_length, 10)
             self.assertEqual(defaults.propainter_ref_stride, 10)
@@ -489,6 +504,11 @@ class TestProPainterStabilize(unittest.TestCase):
                 "--mode", "stabilize",
                 "--inpaint_backend", "diffusion",
                 "--crop_ratio", "0.06",
+                "--out_max_res", "1920",
+                "--fg_depth_gap", "0.22",
+                "--no_fg_protect",
+                "--no_prefill_pinholes",
+                "--depth_vae_chunk_size", "2",
                 "--propainter_scale", "0.75",
                 "--propainter_mask_dilate", "6",
                 "--propainter_subvideo_length", "32",
@@ -502,6 +522,11 @@ class TestProPainterStabilize(unittest.TestCase):
             self.assertEqual(custom.mode, "stabilize")
             self.assertEqual(custom.inpaint_backend, "diffusion")
             self.assertAlmostEqual(custom.crop_ratio, 0.06)
+            self.assertEqual(custom.out_max_res, 1920)
+            self.assertAlmostEqual(custom.fg_depth_gap, 0.22)
+            self.assertTrue(custom.no_fg_protect)
+            self.assertTrue(custom.no_prefill_pinholes)
+            self.assertEqual(custom.depth_vae_chunk_size, 2)
             self.assertAlmostEqual(custom.propainter_scale, 0.75)
             self.assertEqual(custom.propainter_mask_dilate, 6)
             self.assertEqual(custom.propainter_subvideo_length, 32)
@@ -520,6 +545,215 @@ class TestProPainterStabilize(unittest.TestCase):
                 sys.modules.pop("inference", None)
             else:
                 sys.modules["inference"] = orig_inf
+
+    # ------------------------------------------------------------------
+    # 6. Phase-1: Micro-pinhole prefill vs disocclusion slit & border preservation
+    # ------------------------------------------------------------------
+    def test_prefill_micro_pinholes_distinguishes_surface_from_occlusion(self) -> None:
+        h, w = 48, 64
+        vid = torch.zeros((1, 3, h, w), dtype=torch.float32)
+        valid = torch.ones((1, 1, h, w), dtype=torch.float32)
+        depth = torch.full((1, 1, h, w), 35.0, dtype=torch.float32)
+
+        # Background region (x >= 20): green [0.2, 0.6, 0.3], depth=35m
+        vid[0, 0, :, 20:] = 0.2
+        vid[0, 1, :, 20:] = 0.6
+        vid[0, 2, :, 20:] = 0.3
+        # Closer foreground region (x < 18): warm skin [0.9, 0.7, 0.6], depth=3.5m
+        vid[0, 0, :, :18] = 0.9
+        vid[0, 1, :, :18] = 0.7
+        vid[0, 2, :, :18] = 0.6
+        depth[0, 0, :, :18] = 3.5
+
+        # (a) True 2px disocclusion slit between foreground (x=17, z=3.5m) and background (x=20, z=35m)
+        valid[0, 0, 10:38, 18:20] = 0.0
+        vid[0, :, 10:38, 18:20] = 0.0
+        depth[0, 0, 10:38, 18:20] = 0.0
+
+        # (b) Isolated 2x2 splatting micro-pinhole inside continuous glass wall (z=35m)
+        valid[0, 0, 22:24, 42:44] = 0.0
+        vid[0, :, 22:24, 42:44] = 0.0
+        depth[0, 0, 22:24, 42:44] = 0.0
+
+        # (c) Outer border hole (left 3 columns)
+        valid[0, 0, :, :3] = 0.0
+        vid[0, :, :, :3] = 0.0
+        depth[0, 0, :, :3] = 0.0
+
+        out_v, out_m, out_d, stats = prefill_micro_pinholes(
+            vid, valid, depth, max_radius=2, max_rel_depth_gap=0.12, border_margin=4, passes=2
+        )
+        # Micro-pinhole (b) MUST be filled cleanly with background color & depth
+        self.assertGreaterEqual(stats["pinholes_filled_pixels"], 4)
+        self.assertTrue(bool((out_m[0, 0, 22:24, 42:44] > 0.5).all()))
+        np.testing.assert_allclose(
+            out_v[0, :, 22, 42].numpy(), [0.2, 0.6, 0.3], atol=1e-4
+        )
+        self.assertAlmostEqual(float(out_d[0, 0, 22, 42]), 35.0, places=3)
+
+        # True foreground-background disocclusion slit (a) MUST stay hole (valid == 0)
+        self.assertTrue(bool((out_m[0, 0, 14:34, 18:20] < 0.5).all()))
+
+        # Outer border hole (c) MUST stay hole (valid == 0)
+        self.assertTrue(bool((out_m[0, 0, :, :3] < 0.5).all()))
+
+    # ------------------------------------------------------------------
+    # 7. Phase-1: Depth-gated foreground protection blocks dilation & feather bleed
+    # ------------------------------------------------------------------
+    def test_depth_gated_foreground_protection(self) -> None:
+        h, w = 48, 64
+        warped = torch.zeros((3, 2, h, w), dtype=torch.float32)
+        valid = torch.ones((1, 2, h, w), dtype=torch.float32)
+        depth = torch.full((1, 2, h, w), 35.0, dtype=torch.float32)
+
+        # Left half x < 24: close foreground face at z=3.5m, color [0.9, 0.7, 0.6]
+        warped[0, :, :, :24] = 0.9
+        warped[1, :, :, :24] = 0.7
+        warped[2, :, :, :24] = 0.6
+        depth[0, :, :, :24] = 3.5
+
+        # Right half x >= 27: far background wall at z=35m, color [0.2, 0.3, 0.4]
+        warped[0, :, :, 27:] = 0.2
+        warped[1, :, :, 27:] = 0.3
+        warped[2, :, :, 27:] = 0.4
+
+        # 3px disocclusion hole between foreground and background at x = 24..26
+        valid[0, :, :, 24:27] = 0.0
+        depth[0, :, :, 24:27] = 0.0
+
+        # 1) Depth-safe ProPainter mask dilation must NOT eat into foreground x <= 23
+        pp_mask = valid_mask_to_propainter_masks(
+            valid, dilate_px=3, warped_depth_highres=depth, fg_depth_gap=0.18
+        )
+        # Hole itself is 255
+        self.assertTrue(bool((pp_mask[:, :, 24:27] == 255).all()))
+        # Background side (x=27..29) IS dilated into 255
+        self.assertTrue(bool((pp_mask[:, 24, 27:30] == 255).all()))
+        # Foreground side (x=0..23, including immediate boundary x=23!) MUST stay 0!
+        self.assertTrue(bool((pp_mask[:, :, :24] == 0).all()))
+
+        # 2) Depth-safe feathered blending must produce ZERO bleed onto foreground x <= 23
+        inpaint = torch.zeros((3, 2, h, w), dtype=torch.float32)
+        inpaint[1] = 1.0  # bright cyan [0, 1, 1] to detect any tiny bleed
+        inpaint[2] = 1.0
+
+        blended = blend_warped_with_inpaint(
+            warped,
+            valid,
+            inpaint,
+            warped_depth_highres=depth,
+            dilate_px=2,
+            feather_px=4,
+            fg_depth_gap=0.18,
+            match_color=False,
+        )
+        # Every foreground pixel up to exact edge x=23 MUST match warped identically
+        fg_diff = (blended[:, :, :, :24] - warped[:, :, :, :24]).abs().max()
+        self.assertLess(float(fg_diff.item()), 1e-6)
+        # Raw hole x=24..26 MUST be 100% inpainted cyan
+        hole_diff = (blended[:, :, :, 24:27] - inpaint[:, :, :, 24:27]).abs().max()
+        self.assertLess(float(hole_diff.item()), 1e-6)
+        # Background side x=27..28 is dilated into inpaint, while far background x >= 40 stays pure warped
+        bg_far_diff = (blended[:, :, :, 40:] - warped[:, :, :, 40:]).abs().max()
+        self.assertLess(float(bg_far_diff.item()), 1e-6)
+
+    # ------------------------------------------------------------------
+    # 8. Phase-1: Per-frame temporally-smoothed IRLS depth alignment & HD cap uint8
+    # ------------------------------------------------------------------
+    def test_per_frame_depth_alignment_and_hd_uint8_pipeline(self) -> None:
+        rng = np.random.default_rng(7)
+        n, h, w = 36, 32, 48
+        # True inverse depth has gradual scale drift across frames; raw disparity does not
+        raw_disp = torch.zeros((n, 1, h, w), dtype=torch.float32)
+        sparse_obs = []
+        yy, xx = np.meshgrid(np.linspace(0.1, 0.9, h), np.linspace(0.1, 0.9, w), indexing="ij")
+        for i in range(n):
+            base_d = 0.2 + 0.6 * yy
+            raw_disp[i, 0] = torch.from_numpy(base_d.astype(np.float32))
+            true_a = 0.25 + 0.25 * (i / float(n - 1))  # 2x scale drift over clip
+            true_b = 0.02
+            us = rng.integers(2, w - 2, size=80)
+            vs = rng.integers(2, h - 2, size=80)
+            zs = 1.0 / (true_a * base_d[vs, us] + true_b)
+            sparse_obs.append(np.stack([us, vs, zs], axis=1).astype(np.float32))
+
+        aligned, stats = align_disparity_to_colmap(
+            raw_disp, sparse_obs, orig_w=w, orig_h=h, temporal_window=11, smooth_window=7
+        )
+        self.assertEqual(tuple(aligned.shape), (n, 1, h, w))
+        self.assertTrue(stats["aligned"])
+        self.assertTrue(stats["per_frame_aligned"])
+        self.assertLess(stats["median_rel_depth_error"], stats["global_median_rel_depth_error"] * 0.5)
+
+        # Verify uint8 HD tensor with ProPainter max_inpaint_res cap + uint8 HD composite
+        warped_u8 = torch.full((3, 4, 64, 128), 110, dtype=torch.uint8)
+        valid = torch.ones((1, 4, 64, 128), dtype=torch.float16)
+        valid[:, :, :, :10] = 0.0
+        warped_u8[:, :, :, :10] = 0
+        self._set_env("MOCK_PP_MAX_WIDTH", "99999")
+        self._set_env("MOCK_PP_MAX_SUBVIDEO", "99999")
+        self._set_env("MOCK_PP_RECORD_JSON", None)
+        cfg = ProPainterRunConfig(
+            propainter_root=self.mock_root,
+            scale=1.0,
+            max_inpaint_res=64,
+            mask_dilate=1,
+            subvideo_length=16,
+            neighbor_length=6,
+            ref_stride=6,
+            chunk_core_frames=10,
+            chunk_context_frames=2,
+        )
+        inpainted, meta = run_propainter_inpainting(
+            warped_u8, valid, work_dir=self.tmp_dir / "_pp_hd_u8", cfg=cfg
+        )
+        self.assertEqual(meta["target_resolution"], [64, 32])
+        self.assertEqual(meta["warp_resolution"], [128, 64])
+        self.assertEqual(tuple(inpainted.shape), (3, 4, 32, 64))
+
+        blended_u8 = blend_warped_with_inpaint(
+            warped_u8, valid, inpainted, dilate_px=1, feather_px=2, match_color=False, out_dtype=torch.uint8
+        )
+        self.assertEqual(blended_u8.dtype, torch.uint8)
+        self.assertEqual(tuple(blended_u8.shape), (3, 4, 64, 128))
+        # Valid interior stays exact uint8=110
+        self.assertTrue(bool((blended_u8[:, :, :, 20:] == 110).all()))
+        # Border hole is filled (no longer 0)
+        self.assertGreater(int(blended_u8[:, 0, 32, 2].float().mean().item()), 60)
+
+    # ------------------------------------------------------------------
+    # 9. Phase-1: Adaptive FoV-aware spline trajectory optimization
+    # ------------------------------------------------------------------
+    def test_adaptive_fov_aware_spline_trajectory(self) -> None:
+        ts_dir = str(REPO_ROOT / "traj_stabilizer")
+        if ts_dir not in sys.path:
+            sys.path.insert(0, ts_dir)
+        from core.config import load_config
+        from core.spline_trajectory import SplineTrajectoryFitter, trajectory_diagnostics
+
+        n = 360
+        t_axis = np.linspace(0.0, 12.0, n)
+        c2w = np.repeat(np.eye(4, dtype=np.float32)[None], n, axis=0)
+        # Smooth walking path + slow 5-deg yaw curve + 1.5-deg high-freq walking shake
+        c2w[:, 0, 3] = 0.5 * np.sin(0.5 * t_axis) + 0.04 * np.sin(14.0 * t_axis)
+        c2w[:, 1, 3] = 0.05 * np.sin(16.0 * t_axis)
+        c2w[:, 2, 3] = np.linspace(0.0, 12.0, n)
+        yaw = np.deg2rad(5.0 * np.sin(0.6 * t_axis) + 1.5 * np.sin(15.0 * t_axis))
+        for i, a in enumerate(yaw):
+            ca, sa = np.cos(a), np.sin(a)
+            c2w[i, :3, :3] = [[ca, 0.0, sa], [0.0, 1.0, 0.0], [-sa, 0.0, ca]]
+
+        cfg = load_config(REPO_ROOT / "traj_stabilizer" / "configs" / "pspline_global.yaml")
+        cfg.spline.iterations = 400
+        opt = SplineTrajectoryFitter(cfg.spline, device="cpu")
+        res = opt.fit(c2w)
+
+        self.assertEqual(res.c2w.shape, (n, 4, 4))
+        self.assertGreater(res.metadata["resolved_rotation_control_points"], 15)
+        diag = trajectory_diagnostics(torch.from_numpy(c2w), torch.from_numpy(res.c2w))
+        # High-frequency jitter heavily suppressed AND max rotation deviation stays compact
+        self.assertLess(diag.output_angular_acceleration, diag.input_angular_acceleration * 0.05)
+        self.assertLess(diag.rotation_max_deg, 3.0)
 
 
 if __name__ == "__main__":

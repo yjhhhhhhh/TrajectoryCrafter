@@ -62,9 +62,15 @@ def read_video_frames(video_path, process_length, stride, max_res, dataset="open
 
 def save_video(data, images_path, folder=None, fps=8):
     if isinstance(data, np.ndarray):
-        tensor_data = (torch.from_numpy(data) * 255).to(torch.uint8)
+        if data.dtype == np.uint8:
+            tensor_data = torch.from_numpy(data)
+        else:
+            tensor_data = (torch.from_numpy(data).float().clamp(0.0, 1.0) * 255.0 + 0.5).to(torch.uint8)
     elif isinstance(data, torch.Tensor):
-        tensor_data = (data.detach().cpu() * 255).to(torch.uint8)
+        if data.dtype == torch.uint8:
+            tensor_data = data.detach().cpu()
+        else:
+            tensor_data = (data.detach().cpu().float().clamp(0.0, 1.0) * 255.0 + 0.5).to(torch.uint8)
     elif isinstance(data, list):
         folder = [folder] * len(data)
         images = [
@@ -222,7 +228,8 @@ class Warper:
         intrinsic2: Optional[torch.Tensor],
         mask=False,
         twice=False,
-    ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+        return_depth: bool = False,
+    ) -> Tuple[torch.Tensor, torch.Tensor, Optional[torch.Tensor], Optional[torch.Tensor]]:
         """
         Given a frame1 and global transformations transformation1 and transformation2, warps frame1 to next view using
         bilinear splatting.
@@ -271,6 +278,20 @@ class Warper:
         grid = self.create_grid(b, h, w).to(trans_coordinates)
         flow12 = trans_coordinates.permute(0, 3, 1, 2) - grid
         if not twice:
+            if return_depth:
+                warped_frame2, mask2, warped_depth2 = self.bilinear_splatting(
+                    frame1,
+                    mask1,
+                    trans_depth1,
+                    flow12,
+                    None,
+                    is_image=True,
+                    return_depth=True,
+                )
+                if mask:
+                    warped_frame2, mask2 = self.clean_points(warped_frame2, mask2)
+                    warped_depth2 = warped_depth2 * (mask2 > 0.5).to(warped_depth2.dtype)
+                return warped_frame2, mask2, warped_depth2, flow12
             warped_frame2, mask2 = self.bilinear_splatting(
                 frame1, mask1, trans_depth1, flow12, None, is_image=True
             )
@@ -352,7 +373,8 @@ class Warper:
         flow12: torch.Tensor,
         flow12_mask: Optional[torch.Tensor],
         is_image: bool = False,
-    ) -> Tuple[torch.Tensor, torch.Tensor]:
+        return_depth: bool = False,
+    ):
         """
         Bilinear splatting
         :param frame1: (b,c,h,w)
@@ -505,7 +527,40 @@ class Warper:
             assert warped_frame2.min() >= -1.1  # Allow for rounding errors
             assert warped_frame2.max() <= 1.1
             warped_frame2 = torch.clamp(warped_frame2, min=-1, max=1)
-        return warped_frame2, mask2
+        if not return_depth:
+            return warped_frame2, mask2
+
+        depth1_cl = depth1.clamp(min=0.0).unsqueeze(-1).to(warped_frame.dtype)  # (b, h, w, 1)
+        warped_depth_num = torch.zeros(
+            size=(b, h + 2, w + 2, 1), dtype=warped_frame.dtype, device=frame1.device
+        )
+        warped_depth_num.index_put_(
+            (batch_indices, trans_pos_floor[:, 1], trans_pos_floor[:, 0]),
+            depth1_cl * weight_nw,
+            accumulate=True,
+        )
+        warped_depth_num.index_put_(
+            (batch_indices, trans_pos_ceil[:, 1], trans_pos_floor[:, 0]),
+            depth1_cl * weight_sw,
+            accumulate=True,
+        )
+        warped_depth_num.index_put_(
+            (batch_indices, trans_pos_floor[:, 1], trans_pos_ceil[:, 0]),
+            depth1_cl * weight_ne,
+            accumulate=True,
+        )
+        warped_depth_num.index_put_(
+            (batch_indices, trans_pos_ceil[:, 1], trans_pos_ceil[:, 0]),
+            depth1_cl * weight_se,
+            accumulate=True,
+        )
+        warped_depth_cf = torch.moveaxis(warped_depth_num, [0, 1, 2, 3], [0, 2, 3, 1])
+        cropped_warped_depth = warped_depth_cf[:, :, 1:-1, 1:-1]
+        zero_depth = torch.zeros((), dtype=warped_depth_num.dtype, device=frame1.device)
+        warped_depth2 = torch.where(
+            mask, cropped_warped_depth / cropped_weights, zero_depth
+        ).to(frame1.dtype)
+        return warped_frame2, mask2, warped_depth2
 
     def clean_points(self, warped_frame2, mask2):
         warped_frame2 = (warped_frame2 + 1.0) / 2.0

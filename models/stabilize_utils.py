@@ -355,8 +355,16 @@ def align_disparity_to_colmap(
     min_points: int = 30,
     min_depth: float = 0.05,
     max_depth: float = 500.0,
+    temporal_window: int = 21,
+    smooth_window: int = 15,
+    prior_strength: float = 0.05,
 ) -> tuple[torch.Tensor, dict[str, Any]]:
-    """Align DepthCrafter normalized disparity [N,1,H,W] in [0,1] to COLMAP world depth."""
+    """Align DepthCrafter normalized disparity [N,1,H,W] in [0,1] to COLMAP world depth.
+
+    Uses a robust global IRLS fit followed by temporally-smoothed per-frame local-window
+    IRLS refinement (adopted automatically whenever it improves COLMAP depth accuracy)
+    so long videos do not suffer from slow global disparity scale/shift drift.
+    """
     if raw_disp.ndim != 4 or raw_disp.shape[1] != 1:
         raise ValueError(f"Expected raw_disp [N,1,H,W], got {tuple(raw_disp.shape)}")
 
@@ -377,63 +385,157 @@ def align_disparity_to_colmap(
 
     sx = float(w) / float(orig_w)
     sy = float(h) / float(orig_h)
-    d_samples: list[np.ndarray] = []
-    invz_samples: list[np.ndarray] = []
+    per_frame_d: list[np.ndarray] = []
+    per_frame_invz: list[np.ndarray] = []
 
     for i in range(n):
         obs = sparse_obs[i]
         if obs is None or len(obs) == 0:
+            per_frame_d.append(np.empty(0, dtype=np.float64))
+            per_frame_invz.append(np.empty(0, dtype=np.float64))
             continue
         u = np.clip(np.round(obs[:, 0] * sx).astype(np.int64), 0, w - 1)
         v = np.clip(np.round(obs[:, 1] * sy).astype(np.int64), 0, h - 1)
         z = obs[:, 2].astype(np.float64)
         valid = np.isfinite(z) & (z > 1e-3)
         if not np.any(valid):
+            per_frame_d.append(np.empty(0, dtype=np.float64))
+            per_frame_invz.append(np.empty(0, dtype=np.float64))
             continue
-        d_samples.append(disp_np[i, v[valid], u[valid]])
-        invz_samples.append(1.0 / z[valid])
+        per_frame_d.append(disp_np[i, v[valid], u[valid]])
+        per_frame_invz.append(1.0 / z[valid])
 
-    if not d_samples:
+    non_empty_d = [arr for arr in per_frame_d if arr.size > 0]
+    if not non_empty_d:
         return _fallback("zero_valid_samples")
 
-    x = np.concatenate(d_samples, axis=0)
-    y = np.concatenate(invz_samples, axis=0)
+    x_all = np.concatenate(non_empty_d, axis=0)
+    y_all = np.concatenate([arr for arr in per_frame_invz if arr.size > 0], axis=0)
 
-    lo, hi = np.percentile(y, [2.0, 98.0])
-    keep = (y >= lo) & (y <= hi)
+    lo, hi = np.percentile(y_all, [2.0, 98.0])
+    keep = (y_all >= lo) & (y_all <= hi)
     if int(np.sum(keep)) >= min_points:
-        x = x[keep]
-        y = y[keep]
+        x = x_all[keep]
+        y = y_all[keep]
+    else:
+        x, y = x_all, y_all
 
     if x.size < min_points or float(np.std(x)) < 1e-6:
         med_invz = float(np.median(y))
         med_d = max(float(np.median(x)), 1e-3)
-        a, b = med_invz / med_d, 0.0
+        a_global, b_global = med_invz / med_d, 0.0
     else:
         A = np.stack([x, np.ones_like(x)], axis=1)
         weights = np.ones_like(x)
-        a, b = 1.0, 0.0
+        a_global, b_global = 1.0, 0.0
         for _ in range(8):
             sol, _, _, _ = np.linalg.lstsq(A * weights[:, None], y * weights, rcond=None)
-            a, b = float(sol[0]), float(sol[1])
-            resid = np.abs(y - (a * x + b))
+            a_global, b_global = float(sol[0]), float(sol[1])
+            resid = np.abs(y - (a_global * x + b_global))
             mad = float(np.median(resid)) * 1.4826
             delta = max(1.5 * mad, 1e-5)
             weights = np.where(resid <= delta, 1.0, delta / np.maximum(resid, 1e-8))
-        if a <= 1e-8:
+        if a_global <= 1e-8:
             med_invz = float(np.median(y))
             med_d = max(float(np.median(x)), 1e-3)
-            a, b = med_invz / med_d, 0.0
+            a_global, b_global = med_invz / med_d, 0.0
 
-    pred_invz = a * disp_np + b
     min_invz = max(1.0 / float(max_depth), float(np.percentile(y, 1.0)) * 0.25)
+
+    # Evaluate global fit error on filtered per-frame samples
+    filt_d: list[np.ndarray] = []
+    filt_y: list[np.ndarray] = []
+    for i in range(n):
+        di, yi = per_frame_d[i], per_frame_invz[i]
+        if di.size > 0:
+            ki = (yi >= lo) & (yi <= hi)
+            if np.any(ki):
+                di, yi = di[ki], yi[ki]
+        filt_d.append(di)
+        filt_y.append(yi)
+
+    z_gt = 1.0 / y
+    z_pred_global = 1.0 / np.maximum(a_global * x + b_global, min_invz)
+    rel_err_global = np.abs(z_pred_global - z_gt) / np.maximum(z_gt, 1e-6)
+    global_med_err = float(np.median(rel_err_global))
+
+    # Optional per-frame temporally-smoothed IRLS refinement (fixes long-video depth drift)
+    use_per_frame = False
+    a_seq = np.full(n, a_global, dtype=np.float64)
+    b_seq = np.full(n, b_global, dtype=np.float64)
+    if int(temporal_window) > 0 and n >= 10 and a_global > 1e-8:
+        hw = max(1, int(temporal_window) // 2)
+        prior_vec = np.array([a_global, b_global], dtype=np.float64)
+        a_lo, a_hi = 0.35 * a_global, 3.0 * a_global
+        for i in range(n):
+            s_idx = max(0, i - hw)
+            e_idx = min(n, i + hw + 1)
+            xs = [filt_d[j] for j in range(s_idx, e_idx) if filt_d[j].size > 0]
+            if not xs:
+                continue
+            xi = np.concatenate(xs, axis=0)
+            yi = np.concatenate(
+                [filt_y[j] for j in range(s_idx, e_idx) if filt_y[j].size > 0], axis=0
+            )
+            if xi.size < min_points or float(np.std(xi)) < 1e-5:
+                continue
+            Ai = np.stack([xi, np.ones_like(xi)], axis=1)
+            wi = np.ones_like(xi)
+            ai, bi = a_global, b_global
+            for _ in range(5):
+                # Ridge-regularized weighted least squares anchored lightly to global fit
+                reg = float(prior_strength) * float(np.sum(wi))
+                Aw = Ai * wi[:, None]
+                lhs = Aw.T @ Ai + reg * np.eye(2, dtype=np.float64)
+                rhs = Aw.T @ yi + reg * prior_vec
+                try:
+                    sol = np.linalg.solve(lhs, rhs)
+                except np.linalg.LinAlgError:
+                    break
+                ai, bi = float(sol[0]), float(sol[1])
+                resid = np.abs(yi - (ai * xi + bi))
+                mad = float(np.median(resid)) * 1.4826
+                delta = max(1.5 * mad, 1e-5)
+                wi = np.where(resid <= delta, 1.0, delta / np.maximum(resid, 1e-8))
+            if np.isfinite(ai) and np.isfinite(bi) and a_lo <= ai <= a_hi:
+                a_seq[i] = ai
+                b_seq[i] = bi
+
+        a_smooth = _smooth_1d_reflect(a_seq, int(smooth_window))
+        b_smooth = _smooth_1d_reflect(b_seq, int(smooth_window))
+
+        local_errs: list[np.ndarray] = []
+        for i in range(n):
+            if filt_d[i].size == 0:
+                continue
+            zi_gt = 1.0 / filt_y[i]
+            zi_pred = 1.0 / np.maximum(a_smooth[i] * filt_d[i] + b_smooth[i], min_invz)
+            local_errs.append(np.abs(zi_pred - zi_gt) / np.maximum(zi_gt, 1e-6))
+
+        if local_errs:
+            rel_err_local = np.concatenate(local_errs, axis=0)
+            local_med_err = float(np.median(rel_err_local))
+            if local_med_err < global_med_err - 1e-4:
+                use_per_frame = True
+                a_seq = a_smooth
+                b_seq = b_smooth
+                rel_err = rel_err_local
+            else:
+                rel_err = rel_err_global
+        else:
+            rel_err = rel_err_global
+    else:
+        rel_err = rel_err_global
+
+    if use_per_frame:
+        pred_invz = a_seq[:, None, None] * disp_np + b_seq[:, None, None]
+    else:
+        pred_invz = a_global * disp_np + b_global
+
     aligned = np.clip(1.0 / np.maximum(pred_invz, min_invz), min_depth, max_depth).astype(
         np.float32
     )
 
-    z_gt = 1.0 / y
-    z_pred = 1.0 / np.maximum(a * x + b, min_invz)
-    rel_err = np.abs(z_pred - z_gt) / np.maximum(z_gt, 1e-6)
     med_err = float(np.median(rel_err))
     if med_err > 0.35:
         log.warning(
@@ -444,9 +546,11 @@ def align_disparity_to_colmap(
 
     stats = {
         "aligned": True,
+        "per_frame_aligned": bool(use_per_frame),
         "num_points": int(x.size),
-        "scale_a": float(a),
-        "shift_b": float(b),
+        "scale_a": float(a_global),
+        "shift_b": float(b_global),
+        "global_median_rel_depth_error": global_med_err,
         "median_rel_depth_error": med_err,
         "p90_rel_depth_error": float(np.percentile(rel_err, 90.0)),
         "median_colmap_depth": float(np.median(z_gt)),
@@ -653,68 +757,255 @@ def _make_gaussian_kernel_1d(radius: int, dtype: torch.dtype, device: torch.devi
     return k / k.sum().clamp_min(1e-8)
 
 
+def compute_foreground_protection_mask(
+    valid_mask_b: torch.Tensor,
+    warped_depth_b: torch.Tensor,
+    *,
+    protect_radius: int = 8,
+    fg_depth_gap: float = 0.18,
+) -> torch.Tensor:
+    """Identify closer foreground valid pixels bordering disocclusion holes.
+
+    When a disocclusion crack opens between a closer foreground object (e.g., a person's
+    face or lamppost at z=3m) and distant background (z=35m), the hole belongs to the
+    background. This returns a boolean mask [B, 1, H, W] that is True on valid foreground
+    pixels significantly closer than the far-side background bordering the nearby hole, so
+    dilation and feathering expand strictly into the background side and never eat into
+    crisp foreground contours.
+    """
+    import torch.nn.functional as F
+
+    is_valid = valid_mask_b > 0.5
+    hole = (~is_valid).to(warped_depth_b.dtype)
+    if float(hole.max().item()) < 0.5:
+        return torch.zeros_like(is_valid)
+
+    # Valid pixels immediately adjacent (<= 2px) to any hole define the depths bordering the hole.
+    hole_adj = (F.max_pool2d(hole, kernel_size=5, stride=1, padding=2) > 0.5) & is_valid & (
+        warped_depth_b > 1e-4
+    )
+    adj_depth = torch.where(hole_adj, warped_depth_b, torch.zeros_like(warped_depth_b))
+
+    r = max(1, int(protect_radius))
+    z_far_near_hole = F.max_pool2d(adj_depth, kernel_size=2 * r + 1, stride=1, padding=r)
+    gap = float(np.clip(fg_depth_gap, 0.01, 0.9))
+    return (
+        is_valid
+        & (warped_depth_b > 1e-4)
+        & (z_far_near_hole > 1e-4)
+        & (warped_depth_b < z_far_near_hole * (1.0 - gap))
+    )
+
+
+def prefill_micro_pinholes(
+    warped_video: torch.Tensor,
+    valid_mask: torch.Tensor,
+    warped_depth: torch.Tensor,
+    *,
+    max_radius: int = 2,
+    max_rel_depth_gap: float = 0.12,
+    border_margin: int = 4,
+    passes: int = 2,
+    batch_size: int = 16,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, dict[str, Any]]:
+    """Fill tiny isolated point-cloud splatting pinholes on depth-continuous surfaces.
+
+    Distinguishes sparse splatting micro-pinholes (e.g., on oblique glass/tiles where
+    surrounding pixels have nearly identical depth) from true foreground-background
+    disocclusion cracks (where opposite sides have a large depth jump) and outer FOV
+    borders. Only continuous micro-pinholes are interpolated in place; true holes are left
+    untouched for ProPainter / diffusion inpainting.
+
+    Args:
+        warped_video: [N, 3, H, W] tensor (uint8 [0..255] or float [0..1]).
+        valid_mask: [N, 1, H, W] float/uint8 tensor (1=valid, 0=hole).
+        warped_depth: [N, 1, H, W] float tensor (>0 on valid pixels).
+    """
+    import torch.nn.functional as F
+
+    if warped_video.ndim != 4 or warped_video.shape[1] != 3:
+        raise ValueError(f"Expected warped_video [N,3,H,W], got {tuple(warped_video.shape)}")
+    n, _, h, w = warped_video.shape
+    is_u8 = warped_video.dtype == torch.uint8
+
+    out_vid = warped_video.clone()
+    out_msk = valid_mask.clone()
+    out_dep = warped_depth.clone()
+
+    r = max(1, int(max_radius))
+    k_size = 2 * r + 1
+    bm = max(0, int(border_margin))
+    gap_thresh = float(max_rel_depth_gap)
+
+    # 2D Gaussian weights over (2r+1)x(2r+1) window
+    k1d = _make_gaussian_kernel_1d(r, dtype=torch.float32, device=torch.device("cpu"))
+    k2d = (k1d[:, None] * k1d[None, :]).view(1, 1, k_size, k_size)
+    k2d_rgb = k2d.repeat(3, 1, 1, 1)
+
+    # 1D directional kernels for opposite-side enclosure checks
+    k_left = torch.zeros((1, 1, 1, k_size), dtype=torch.float32)
+    k_left[0, 0, 0, :r] = 1.0
+    k_right = torch.zeros((1, 1, 1, k_size), dtype=torch.float32)
+    k_right[0, 0, 0, r + 1 :] = 1.0
+    k_up = torch.zeros((1, 1, k_size, 1), dtype=torch.float32)
+    k_up[0, 0, :r, 0] = 1.0
+    k_down = torch.zeros((1, 1, k_size, 1), dtype=torch.float32)
+    k_down[0, 0, r + 1 :, 0] = 1.0
+
+    inner_region = torch.zeros((1, 1, h, w), dtype=torch.bool)
+    if h > 2 * bm and w > 2 * bm:
+        inner_region[:, :, bm : h - bm, bm : w - bm] = True
+
+    hole_before_sum = 0.0
+    hole_after_sum = 0.0
+    filled_total = 0
+    step = max(1, int(batch_size))
+    large_z = 1e6
+
+    for s in range(0, n, step):
+        e = min(s + step, n)
+        vb = out_vid[s:e].float() / 255.0 if is_u8 else out_vid[s:e].float()
+        mb = (out_msk[s:e].float() > 0.5).float()
+        db = out_dep[s:e].float().clamp_min(0.0)
+        hole_before_sum += float((1.0 - mb).sum().item())
+
+        for _ in range(max(1, int(passes))):
+            is_valid = mb > 0.5
+            is_hole = ~is_valid
+            if not bool((is_hole & inner_region).any()):
+                break
+
+            # Opposite-side enclosure: hole pixel has valid pixels on both left & right
+            # OR both top & bottom within `r` pixels (excludes borders & large holes).
+            has_l = F.conv2d(mb, k_left, padding=(0, r)) > 0.5
+            has_r = F.conv2d(mb, k_right, padding=(0, r)) > 0.5
+            has_u = F.conv2d(mb, k_up, padding=(r, 0)) > 0.5
+            has_d = F.conv2d(mb, k_down, padding=(r, 0)) > 0.5
+            enclosed = (has_l & has_r) | (has_u & has_d)
+
+            # Depth continuity across surrounding valid pixels inside (2r+1)x(2r+1)
+            valid_pos = is_valid & (db > 1e-4)
+            z_max = F.max_pool2d(
+                torch.where(valid_pos, db, torch.zeros_like(db)),
+                kernel_size=k_size,
+                stride=1,
+                padding=r,
+            )
+            inv_for_min = torch.where(
+                valid_pos,
+                (large_z - db).clamp_min(0.0),
+                torch.zeros_like(db),
+            )
+            z_min = large_z - F.max_pool2d(inv_for_min, kernel_size=k_size, stride=1, padding=r)
+            depth_cont = (z_min > 1e-4) & (z_max > 1e-4) & (
+                (z_max - z_min) / z_min.clamp_min(1e-4) <= gap_thresh
+            )
+
+            fill_mask = is_hole & inner_region & enclosed & depth_cont
+            cnt = int(fill_mask.sum().item())
+            if cnt == 0:
+                break
+
+            w_sum = F.conv2d(mb, k2d, padding=r).clamp_min(1e-6)
+            rgb_interp = F.conv2d(vb * mb, k2d_rgb, padding=r, groups=3) / w_sum
+            dep_interp = F.conv2d(db * mb, k2d, padding=r) / w_sum
+
+            vb = torch.where(fill_mask.expand_as(vb), rgb_interp.clamp(0.0, 1.0), vb)
+            db = torch.where(fill_mask, dep_interp, db)
+            mb = torch.where(fill_mask, torch.ones_like(mb), mb)
+            filled_total += cnt
+
+        hole_after_sum += float((1.0 - mb).sum().item())
+        if is_u8:
+            out_vid[s:e] = (vb.clamp(0.0, 1.0) * 255.0 + 0.5).to(torch.uint8)
+        else:
+            out_vid[s:e] = vb.to(warped_video.dtype)
+        out_msk[s:e] = mb.to(valid_mask.dtype)
+        out_dep[s:e] = db.to(warped_depth.dtype)
+
+    total_px = float(max(1, n * h * w))
+    stats = {
+        "pinholes_filled_pixels": int(filled_total),
+        "hole_ratio_before": hole_before_sum / total_px,
+        "hole_ratio_after": hole_after_sum / total_px,
+        "max_radius": r,
+        "max_rel_depth_gap": gap_thresh,
+    }
+    return out_vid, out_msk, out_dep, stats
+
+
 def _feather_hole_mask_batch(
     valid_mask_b: torch.Tensor,
     dilate_px: int,
     feather_px: int,
+    *,
+    fg_protect_b: torch.Tensor | None = None,
 ) -> torch.Tensor:
     """Build outward-feathered hole blend weight [B, 1, H, W] in [0, 1].
 
-    - Raw hole pixels (valid_mask == 0) and their `dilate_px` safety margin receive
-      weight == 1.0 (100% diffusion inpainting, zero dark hole bleeding).
-    - Outside the dilated core, weight smoothly decays from 1.0 -> 0.0 over `feather_px`
-      pixels into valid projected pixels.
+    - Raw hole pixels (`valid_mask == 0`) always receive weight == 1.0.
+    - Safety dilation (`dilate_px`) and smooth Gaussian decay (`feather_px`) expand
+      strictly by their stated radii without redundant double-dilation.
+    - When `fg_protect_b` is provided, both dilation and feathering are blocked from
+      bleeding onto closer foreground pixels (weight is forced to 0.0 on valid protected
+      foreground pixels).
     """
     import torch.nn.functional as F
 
     hole = (1.0 - valid_mask_b).clamp(0.0, 1.0)
+    raw_valid = hole < 0.5
     if float(hole.max().item()) < 1e-6:
         return torch.zeros_like(hole)
 
     if dilate_px > 0:
         d = int(dilate_px)
-        hole_core = F.max_pool2d(hole, kernel_size=2 * d + 1, stride=1, padding=d)
+        dilated = F.max_pool2d(hole, kernel_size=2 * d + 1, stride=1, padding=d)
+        if fg_protect_b is not None:
+            dilated = torch.where(fg_protect_b & raw_valid, torch.zeros_like(dilated), dilated)
+        hole_core = torch.maximum(hole, dilated)
     else:
         hole_core = hole
 
     if feather_px <= 0:
         return hole_core
 
-    # Expand by half feather radius before Gaussian blur so transition starts at hole_core edge
     f_rad = int(feather_px)
-    half_f = max(1, f_rad // 2)
-    expanded = F.max_pool2d(
-        hole_core, kernel_size=2 * half_f + 1, stride=1, padding=half_f
-    )
-
     k1d = _make_gaussian_kernel_1d(f_rad, dtype=hole.dtype, device=hole.device)
     kx = k1d.view(1, 1, 1, -1)
     ky = k1d.view(1, 1, -1, 1)
 
-    blurred = F.pad(expanded, (f_rad, f_rad, 0, 0), mode="replicate")
+    blurred = F.pad(hole_core, (f_rad, f_rad, 0, 0), mode="replicate")
     blurred = F.conv2d(blurred, kx)
     blurred = F.pad(blurred, (0, 0, f_rad, f_rad), mode="replicate")
     blurred = F.conv2d(blurred, ky)
 
-    return torch.maximum(blurred, hole_core).clamp(0.0, 1.0)
+    # At a step boundary of hole_core, symmetric Gaussian blur equals ~0.5; scaling by 2.0
+    # yields a C0-continuous 1.0 -> 0.0 ramp spanning exactly `f_rad` pixels outward.
+    weight = torch.maximum((blurred * 2.0).clamp(0.0, 1.0), hole_core).clamp(0.0, 1.0)
+    if fg_protect_b is not None:
+        weight = torch.where(fg_protect_b & raw_valid, torch.zeros_like(weight), weight)
+    return weight
 
 
 def center_crop_and_resize_video(
     video: torch.Tensor,
     valid_mask: torch.Tensor,
     crop_ratio: float,
-) -> tuple[torch.Tensor, torch.Tensor, dict[str, Any]]:
-    """Center-crop warped video & valid mask by `crop_ratio` and resize back to original size.
+    *,
+    warped_depth: torch.Tensor | None = None,
+    batch_size: int = 32,
+):
+    """Center-crop warped video & valid mask (and optional depth) by `crop_ratio` and resize back.
 
     Args:
-        video: [N, C, H, W] float tensor in [0, 1].
+        video: [N, C, H, W] tensor (uint8 [0..255] or float [0..1]).
         valid_mask: [N, 1, H, W] float tensor (1=valid, 0=hole).
         crop_ratio: Total fraction removed along each axis in [0.0, 0.4].
-            E.g., 0.06 crops ~3% from left/right and ~3% from top/bottom, keeping the
-            central 94% x 94% region and scaling it back to (H, W).
+        warped_depth: Optional [N, 1, H, W] depth tensor to crop/resize in lockstep.
 
     Returns:
-        (cropped_resized_video, cropped_resized_mask, stats_dict)
+        When `warped_depth is None`: (cropped_resized_video, cropped_resized_mask, stats_dict)
+        When `warped_depth` is given: (cropped_resized_video, cropped_resized_mask, cropped_resized_depth, stats_dict)
     """
     import torch.nn.functional as F
 
@@ -722,15 +1013,18 @@ def center_crop_and_resize_video(
     if ratio < 0.0 or ratio >= 0.5:
         raise ValueError(f"crop_ratio must lie in [0.0, 0.5), got {ratio}")
 
-    hole_before = float((1.0 - valid_mask).clamp(0.0, 1.0).mean().item())
+    hole_before = float((1.0 - valid_mask.float()).clamp(0.0, 1.0).mean().item())
     if ratio <= 1e-6:
-        return video, valid_mask, {
+        stats = {
             "crop_ratio": 0.0,
             "hole_ratio_before": hole_before,
             "hole_ratio_after": hole_before,
         }
+        if warped_depth is None:
+            return video, valid_mask, stats
+        return video, valid_mask, warped_depth, stats
 
-    _, _, h, w = video.shape
+    n, c, h, w = video.shape
     dy = int(round(h * ratio * 0.5))
     dx = int(round(w * ratio * 0.5))
     dy = min(dy, max(0, (h - 16) // 2))
@@ -739,16 +1033,31 @@ def center_crop_and_resize_video(
     y0, y1 = dy, h - dy
     x0, x1 = dx, w - dx
 
-    vid_crop = video[:, :, y0:y1, x0:x1]
-    msk_crop = valid_mask[:, :, y0:y1, x0:x1]
+    is_u8 = video.dtype == torch.uint8
+    vid_out = torch.empty_like(video)
+    msk_out = torch.empty_like(valid_mask)
+    dep_out = torch.empty_like(warped_depth) if warped_depth is not None else None
+    step = max(1, int(batch_size))
 
-    vid_out = F.interpolate(
-        vid_crop, size=(h, w), mode="bicubic", align_corners=False
-    ).clamp(0.0, 1.0)
-    msk_out = F.interpolate(msk_crop, size=(h, w), mode="nearest")
-    hole_after = float((1.0 - msk_out).clamp(0.0, 1.0).mean().item())
+    for s in range(0, n, step):
+        e = min(s + step, n)
+        vc = video[s:e, :, y0:y1, x0:x1]
+        vc_f = vc.float() / 255.0 if is_u8 else vc.float()
+        vr = F.interpolate(vc_f, size=(h, w), mode="bicubic", align_corners=False).clamp(0.0, 1.0)
+        if is_u8:
+            vid_out[s:e] = (vr * 255.0 + 0.5).to(torch.uint8)
+        else:
+            vid_out[s:e] = vr.to(video.dtype)
 
-    return vid_out, msk_out, {
+        mc = valid_mask[s:e, :, y0:y1, x0:x1].float()
+        msk_out[s:e] = F.interpolate(mc, size=(h, w), mode="nearest").to(valid_mask.dtype)
+
+        if dep_out is not None and warped_depth is not None:
+            dc = warped_depth[s:e, :, y0:y1, x0:x1].float()
+            dep_out[s:e] = F.interpolate(dc, size=(h, w), mode="nearest").to(warped_depth.dtype)
+
+    hole_after = float((1.0 - msk_out.float()).clamp(0.0, 1.0).mean().item())
+    stats = {
         "crop_ratio": ratio,
         "crop_box_xyxy": [x0, y0, x1, y1],
         "cropped_size": [x1 - x0, y1 - y0],
@@ -756,6 +1065,9 @@ def center_crop_and_resize_video(
         "hole_ratio_before": hole_before,
         "hole_ratio_after": hole_after,
     }
+    if warped_depth is None:
+        return vid_out, msk_out, stats
+    return vid_out, msk_out, dep_out, stats
 
 
 def blend_warped_with_inpaint(
@@ -763,62 +1075,76 @@ def blend_warped_with_inpaint(
     valid_mask_highres: torch.Tensor,
     inpainted_video: torch.Tensor,
     *,
-    dilate_px: int = 4,
-    feather_px: int = 8,
+    warped_depth_highres: torch.Tensor | None = None,
+    dilate_px: int = 1,
+    feather_px: int = 3,
+    fg_depth_gap: float = 0.18,
     match_color: bool = True,
     batch_size: int = 16,
+    out_dtype: torch.dtype | None = None,
 ) -> torch.Tensor:
     """Composite inpainted holes (ProPainter or diffusion) onto high-resolution warped frames.
 
-    Keeps sharp original projected pixels wherever `valid_mask_highres == 1` while smoothly
-    pasting color-matched inpainted content into hole/border regions.
+    Keeps sharp original projected pixels wherever `valid_mask_highres == 1`, protects
+    closer foreground contours using `warped_depth_highres` (if supplied), and smoothly
+    pastes inpainted pixels strictly into hole/background regions.
 
     Args:
-        warped_highres: [3, T, H_hi, W_hi] float tensor in [0, 1].
-        valid_mask_highres: [1, T, H_hi, W_hi] float tensor (1=valid, 0=hole).
+        warped_highres: [3, T, H_hi, W_hi] tensor (uint8 [0..255] or float [0..1]).
+        valid_mask_highres: [1, T, H_hi, W_hi] tensor (1=valid, 0=hole).
         inpainted_video: [3, T, H_in, W_in] float tensor in [0, 1].
-        dilate_px: Safety dilation around holes to cover point-cloud edge jaggedness.
-        feather_px: Outward Gaussian feather radius for seamless blending.
-        match_color: Align inpainted RGB mean/std to high-res valid pixels before blending.
-        batch_size: Frames processed per mini-batch to keep RAM low on long videos.
+        warped_depth_highres: Optional [1, T, H_hi, W_hi] warped depth for foreground protection.
+        dilate_px: Safety dilation into background side around holes (default: 1).
+        feather_px: Outward Gaussian feather radius into background side (default: 3).
+        fg_depth_gap: Relative depth threshold to protect closer foreground objects.
+        match_color: Align inpainted RGB mean/std to valid pixels before blending.
+        batch_size: Frames processed per mini-batch to keep RAM low on long/1080p videos.
+        out_dtype: Output tensor dtype (defaults to torch.uint8 if warped_highres is uint8,
+            else torch.float32).
 
     Returns:
-        High-resolution blended video [3, T, H_hi, W_hi] float32 in [0, 1].
+        High-resolution blended video [3, T, H_hi, W_hi] in [0, 1] (float) or [0, 255] (uint8).
     """
     import torch.nn.functional as F
 
     if warped_highres.ndim != 4 or warped_highres.shape[0] != 3:
         raise ValueError(f"Expected warped_highres [3,T,H,W], got {tuple(warped_highres.shape)}")
     _, t_len, h_hi, w_hi = warped_highres.shape
+    src_is_u8 = warped_highres.dtype == torch.uint8
+    target_dtype = out_dtype if out_dtype is not None else (torch.uint8 if src_is_u8 else torch.float32)
 
     # Pre-match inpainted color to high-res warped valid pixels at the inpainted resolution.
     inpaint_matched = inpainted_video.detach().cpu().float()
     if match_color:
         _, _, h_in, w_in = inpaint_matched.shape
-        if (h_in, w_in) != (h_hi, w_hi):
-            warp_ref = F.interpolate(
-                warped_highres.permute(1, 0, 2, 3).float(),
-                size=(h_in, w_in),
-                mode="bilinear",
-                align_corners=False,
-            ).permute(1, 0, 2, 3)
-            mask_ref = F.interpolate(
-                valid_mask_highres.permute(1, 0, 2, 3).float(),
-                size=(h_in, w_in),
-                mode="nearest",
-            ).permute(1, 0, 2, 3)
-        else:
-            warp_ref = warped_highres.float()
-            mask_ref = valid_mask_highres.float()
+        warp_ref = torch.empty((3, t_len, h_in, w_in), dtype=torch.float32)
+        mask_ref = torch.empty((1, t_len, h_in, w_in), dtype=torch.float32)
+        step = max(1, int(batch_size))
+        for s in range(0, t_len, step):
+            e = min(s + step, t_len)
+            wb = warped_highres[:, s:e].permute(1, 0, 2, 3).float()
+            if src_is_u8:
+                wb = wb / 255.0
+            mb = valid_mask_highres[:, s:e].permute(1, 0, 2, 3).float()
+            if (h_in, w_in) != (h_hi, w_hi):
+                wb = F.interpolate(wb, size=(h_in, w_in), mode="bilinear", align_corners=False)
+                mb = F.interpolate(mb, size=(h_in, w_in), mode="nearest")
+            warp_ref[:, s:e] = wb.permute(1, 0, 2, 3)
+            mask_ref[:, s:e] = mb.permute(1, 0, 2, 3)
         inpaint_matched = match_color_and_luminance(
             inpaint_matched, warp_ref, mask_ref, ref_smooth_window=7
         )
+        del warp_ref, mask_ref
 
-    out = torch.empty((3, t_len, h_hi, w_hi), dtype=torch.float32)
+    out = torch.empty((3, t_len, h_hi, w_hi), dtype=target_dtype)
     step = max(1, int(batch_size))
+    protect_r = max(int(dilate_px) + int(feather_px) + 2, 6)
+
     for s in range(0, t_len, step):
         e = min(s + step, t_len)
-        w_batch = warped_highres[:, s:e].float()  # [3, B, H_hi, W_hi]
+        w_batch = warped_highres[:, s:e].float()
+        if src_is_u8:
+            w_batch = w_batch / 255.0
         m_batch = valid_mask_highres[:, s:e].permute(1, 0, 2, 3).float()  # [B, 1, H_hi, W_hi]
         d_batch = inpaint_matched[:, s:e].permute(1, 0, 2, 3)  # [B, 3, H_in, W_in]
 
@@ -830,10 +1156,29 @@ def blend_warped_with_inpaint(
             d_hi = d_batch
         d_hi = d_hi.permute(1, 0, 2, 3)  # [3, B, H_hi, W_hi]
 
-        weight = _feather_hole_mask_batch(m_batch, dilate_px=dilate_px, feather_px=feather_px)
+        fg_prot = None
+        if warped_depth_highres is not None:
+            dep_b = warped_depth_highres[:, s:e].permute(1, 0, 2, 3).float()
+            fg_prot = compute_foreground_protection_mask(
+                m_batch,
+                dep_b,
+                protect_radius=protect_r,
+                fg_depth_gap=fg_depth_gap,
+            )
+
+        weight = _feather_hole_mask_batch(
+            m_batch,
+            dilate_px=dilate_px,
+            feather_px=feather_px,
+            fg_protect_b=fg_prot,
+        )
         weight = weight.permute(1, 0, 2, 3)  # [1, B, H_hi, W_hi]
 
-        out[:, s:e] = ((1.0 - weight) * w_batch + weight * d_hi).clamp(0.0, 1.0)
+        blended_b = ((1.0 - weight) * w_batch + weight * d_hi).clamp(0.0, 1.0)
+        if target_dtype == torch.uint8:
+            out[:, s:e] = (blended_b * 255.0 + 0.5).to(torch.uint8)
+        else:
+            out[:, s:e] = blended_b.to(target_dtype)
 
     return out
 
