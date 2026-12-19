@@ -219,7 +219,7 @@ def get_parser():
         type=str,
         default='6dof',
         choices=['6dof', 'rotation_only'],
-        help="Stabilization mode: '6dof' (with COLMAP depth scale alignment) or 'rotation_only'",
+        help="Stabilization mode: '6dof' (COLMAP-aligned depth warp + bicubic refine) or 'rotation_only' (depth-free Homography Bicubic warp)",
     )
     parser.add_argument(
         '--start_frame',
@@ -322,6 +322,18 @@ def get_parser():
         action='store_true',
         default=False,
         help='Disable continuous-surface isolated micro-pinhole prefilling after 3D warping',
+    )
+    parser.add_argument(
+        '--no_bicubic_refine',
+        action='store_true',
+        default=False,
+        help='Disable depth-consistent backward bicubic refinement in 6dof warping',
+    )
+    parser.add_argument(
+        '--flying_pixel_thresh',
+        type=float,
+        default=0.08,
+        help='Relative log-depth slope threshold for filtering flying pixels before 6dof warping (0=disable, default: 0.08)',
     )
     parser.add_argument(
         '--depth_vae_chunk_size',

@@ -229,6 +229,8 @@ class Warper:
         mask=False,
         twice=False,
         return_depth: bool = False,
+        bicubic_refine: bool = False,
+        bicubic_depth_tol: float = 0.08,
     ) -> Tuple[torch.Tensor, torch.Tensor, Optional[torch.Tensor], Optional[torch.Tensor]]:
         """
         Given a frame1 and global transformations transformation1 and transformation2, warps frame1 to next view using
@@ -278,7 +280,7 @@ class Warper:
         grid = self.create_grid(b, h, w).to(trans_coordinates)
         flow12 = trans_coordinates.permute(0, 3, 1, 2) - grid
         if not twice:
-            if return_depth:
+            if return_depth or bicubic_refine:
                 warped_frame2, mask2, warped_depth2 = self.bilinear_splatting(
                     frame1,
                     mask1,
@@ -288,10 +290,24 @@ class Warper:
                     is_image=True,
                     return_depth=True,
                 )
+                if bicubic_refine:
+                    warped_frame2 = self._backward_bicubic_refine(
+                        frame1=frame1,
+                        mask1=mask1,
+                        depth1=depth1,
+                        warped_frame2=warped_frame2,
+                        mask2=mask2,
+                        warped_depth2=warped_depth2,
+                        transformation1=transformation1,
+                        transformation2=transformation2,
+                        intrinsic1=intrinsic1,
+                        intrinsic2=intrinsic2,
+                        depth_tol=bicubic_depth_tol,
+                    )
                 if mask:
                     warped_frame2, mask2 = self.clean_points(warped_frame2, mask2)
                     warped_depth2 = warped_depth2 * (mask2 > 0.5).to(warped_depth2.dtype)
-                return warped_frame2, mask2, warped_depth2, flow12
+                return warped_frame2, mask2, (warped_depth2 if return_depth else None), flow12
             warped_frame2, mask2 = self.bilinear_splatting(
                 frame1, mask1, trans_depth1, flow12, None, is_image=True
             )
@@ -561,6 +577,115 @@ class Warper:
             mask, cropped_warped_depth / cropped_weights, zero_depth
         ).to(frame1.dtype)
         return warped_frame2, mask2, warped_depth2
+
+    def _backward_bicubic_refine(
+        self,
+        frame1: torch.Tensor,
+        mask1: torch.Tensor,
+        depth1: torch.Tensor,
+        warped_frame2: torch.Tensor,
+        mask2: torch.Tensor,
+        warped_depth2: torch.Tensor,
+        transformation1: torch.Tensor,
+        transformation2: torch.Tensor,
+        intrinsic1: torch.Tensor,
+        intrinsic2: torch.Tensor,
+        depth_tol: float = 0.08,
+        cliff_rel_thresh: float = 0.08,
+    ) -> torch.Tensor:
+        """Refine forward-splatted RGB via depth-consistent backward bicubic sampling.
+
+        Uses the Z-buffer-resolved target depth `warped_depth2` to back-project every valid
+        target pixel into the source frame and sample `frame1` with bicubic interpolation.
+        Depth cliffs fall back to Z-buffered `warped_frame2` to avoid cubic halo ringing.
+        """
+        b, _, h, w = frame1.shape
+        device = frame1.device
+
+        T_t2s = torch.bmm(
+            transformation1.double(), torch.linalg.inv(transformation2.double())
+        )
+        R_t2s = T_t2s[:, :3, :3]
+        t_t2s = T_t2s[:, :3, 3]
+        K2_inv = torch.linalg.inv(intrinsic2.double())
+        K1_d = intrinsic1.double()
+
+        xs = torch.arange(w, device=device, dtype=torch.float64)
+        ys = torch.arange(h, device=device, dtype=torch.float64)
+        yy, xx = torch.meshgrid(ys, xs, indexing="ij")
+        ones = torch.ones_like(xx)
+        p_tgt = torch.stack([xx, yy, ones], dim=-1)  # (h, w, 3)
+
+        rays_t = torch.einsum("bij,hwj->bhwi", K2_inv, p_tgt)
+        pts_t = rays_t * warped_depth2[:, 0].double().unsqueeze(-1)
+        pts_s = torch.einsum("bij,bhwj->bhwi", R_t2s, pts_t) + t_t2s[:, None, None, :]
+        proj_s = torch.einsum("bij,bhwj->bhwi", K1_d, pts_s)
+
+        z_s_proj = proj_s[..., 2]
+        in_front = z_s_proj > 1e-4
+        z_safe = torch.where(in_front, z_s_proj, torch.ones_like(z_s_proj))
+        u_s = proj_s[..., 0] / z_safe
+        v_s = proj_s[..., 1] / z_safe
+
+        in_bounds = (
+            in_front
+            & (u_s >= 0.0)
+            & (u_s <= float(w - 1))
+            & (v_s >= 0.0)
+            & (v_s <= float(h - 1))
+        )
+
+        denom_x = max(float(w - 1), 1.0)
+        denom_y = max(float(h - 1), 1.0)
+        gx = (2.0 * u_s / denom_x - 1.0).to(frame1.dtype)
+        gy = (2.0 * v_s / denom_y - 1.0).to(frame1.dtype)
+        grid = torch.stack([gx, gy], dim=-1)
+
+        m1_near = F.grid_sample(
+            mask1, grid, mode="nearest", padding_mode="zeros", align_corners=True
+        )[:, 0]
+        d1_bilin = F.grid_sample(
+            depth1, grid, mode="bilinear", padding_mode="border", align_corners=True
+        )[:, 0]
+        d1_near = F.grid_sample(
+            depth1, grid, mode="nearest", padding_mode="border", align_corners=True
+        )[:, 0]
+
+        z_s_f = z_s_proj.to(frame1.dtype)
+        rel_err = torch.minimum(
+            (z_s_f - d1_bilin).abs(), (z_s_f - d1_near).abs()
+        ) / z_s_f.clamp_min(1e-4)
+
+        d1_pos = depth1.clamp_min(1e-4)
+        d1_max = F.max_pool2d(d1_pos, kernel_size=3, stride=1, padding=1)
+        d1_min = -F.max_pool2d(-d1_pos, kernel_size=3, stride=1, padding=1)
+        is_cliff_src = (
+            (d1_max - d1_min) / d1_min.clamp_min(1e-4) > float(cliff_rel_thresh)
+        ).to(frame1.dtype)
+        on_cliff = (
+            F.grid_sample(
+                is_cliff_src,
+                grid,
+                mode="nearest",
+                padding_mode="border",
+                align_corners=True,
+            )[:, 0]
+            > 0.5
+        )
+
+        use_bicubic = (
+            (mask2[:, 0] > 0.5)
+            & (warped_depth2[:, 0] > 1e-4)
+            & in_bounds
+            & (m1_near > 0.5)
+            & (rel_err <= float(depth_tol))
+            & (~on_cliff)
+        )
+
+        bicubic_rgb = F.grid_sample(
+            frame1, grid, mode="bicubic", padding_mode="border", align_corners=True
+        ).clamp(-1.0, 1.0)
+        return torch.where(use_bicubic.unsqueeze(1), bicubic_rgb, warped_frame2)
 
     def clean_points(self, warped_frame2, mask2):
         warped_frame2 = (warped_frame2 + 1.0) / 2.0

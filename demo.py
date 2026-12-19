@@ -19,7 +19,9 @@ from models.stabilize_utils import (
     build_hybrid_reference,
     center_crop_and_resize_video,
     compute_chunk_windows,
+    compute_flying_pixel_mask,
     cosine_blend_weights,
+    downsample_masked_video_and_mask,
     load_aligned_frames,
     load_stabilized_pose_data,
     match_color_and_luminance,
@@ -28,6 +30,8 @@ from models.stabilize_utils import (
     prefill_micro_pinholes,
     probe_video_fps,
     scale_intrinsics,
+    upsample_depth_edge_aware,
+    warp_frame_homography_bicubic,
 )
 from models.utils import *
 from diffusers import (
@@ -745,20 +749,38 @@ class TrajCrafter:
         fg_protect = not bool(getattr(opts, "no_fg_protect", False))
         fg_depth_gap = float(getattr(opts, "fg_depth_gap", 0.18))
         do_prefill = not bool(getattr(opts, "no_prefill_pinholes", False))
+        do_bicubic_refine = not bool(getattr(opts, "no_bicubic_refine", False))
+        flying_thresh = float(getattr(opts, "flying_pixel_thresh", 0.08))
+        is_rot_only = str(opts.stab_type).lower() == "rotation_only"
 
         print(
             f"==> [Stabilize] backend={inpaint_backend}, frames={n_frames} [{start}..{end - 1}] "
             f"(filled_missing={len(pose_data.filled_missing_indices)}), "
             f"stab_type={opts.stab_type}, depth_res={proc_w}x{proc_h}, warp_res={warp_w}x{warp_h}, "
             f"sample={sample_w}x{sample_h}, crop_ratio={crop_ratio:.3f}, "
-            f"fg_protect={fg_protect} (gap={fg_depth_gap:.2f}), prefill_pinholes={do_prefill}"
+            f"fg_protect={fg_protect and not is_rot_only} (gap={fg_depth_gap:.2f}), "
+            f"prefill_pinholes={do_prefill and not is_rot_only}, "
+            f"bicubic_refine={do_bicubic_refine}, flying_thresh={flying_thresh:.3f}"
         )
 
-        # 1. Load frames strictly aligned to COLMAP + stabilized trajectory order
-        frames_np = load_aligned_frames(pose_data.image_dir, names, proc_w, proc_h)
+        # 1. Prepare frame list & diffusion windows
+        #    In rotation_only mode, DepthCrafter is skipped completely, so we avoid loading a
+        #    separate proc_w x proc_h copy of the entire video into RAM.
         windows = compute_chunk_windows(
             n_frames, chunk_len=49, overlap=int(opts.chunk_overlap)
         )
+        frames_np: np.ndarray | None = None
+        if not is_rot_only:
+            frames_np = load_aligned_frames(pose_data.image_dir, names, proc_w, proc_h)
+
+        def _load_caption_frame(idx: int) -> np.ndarray:
+            if frames_np is not None:
+                return frames_np[idx]
+            with Image.open(pose_data.image_dir / names[idx]) as im:
+                im_rgb = im.convert("RGB")
+                if im_rgb.size != (proc_w, proc_h):
+                    im_rgb = im_rgb.resize((proc_w, proc_h), Image.Resampling.BILINEAR)
+                return np.asarray(im_rgb, dtype=np.float32) / 255.0
 
         # 2. BLIP-2 captions (ONLY needed for diffusion backend; skipped completely for ProPainter)
         chunk_prompts: list[str] = []
@@ -776,14 +798,14 @@ class TrajCrafter:
                     print("==> [Stabilize] Running BLIP-2 captioning per 49-frame chunk...")
                     for c_idx, (s, e) in enumerate(windows):
                         mid_idx = (s + e - 1) // 2
-                        cap = self.get_caption(opts, frames_np[mid_idx])
+                        cap = self.get_caption(opts, _load_caption_frame(mid_idx))
                         chunk_prompts.append(cap)
                         print(
                             f"    chunk {c_idx + 1}/{len(windows)} [{s}..{e - 1}] (mid={mid_idx}): {cap}"
                         )
                 else:
                     mid_global = n_frames // 2
-                    cap = self.get_caption(opts, frames_np[mid_global])
+                    cap = self.get_caption(opts, _load_caption_frame(mid_global))
                     chunk_prompts = [cap for _ in windows]
                     print(
                         f"==> [Stabilize] Using single global BLIP-2 prompt (frame {mid_global}): {cap}"
@@ -809,44 +831,63 @@ class TrajCrafter:
         else:
             print("==> [Stabilize] ProPainter backend selected: skipping BLIP-2 and 5B diffusion models.")
 
-        # 3. Depth estimation via DepthCrafter (staged loading & immediate release)
-        depth_win = min(int(opts.window_size), 48) if opts.low_gpu_memory_mode else int(opts.window_size)
-        depth_ov = min(int(opts.overlap), max(4, depth_win // 4))
-        vae_chunk = int(getattr(opts, "depth_vae_chunk_size", 0) or 0)
-        if vae_chunk <= 0:
-            vae_chunk = 2 if opts.low_gpu_memory_mode else 4
-        print(
-            f"==> [Stabilize] Running DepthCrafter on {n_frames} frames "
-            f"(window_size={depth_win}, overlap={depth_ov}, vae_chunk={vae_chunk})..."
-        )
-        self.depth_estimater = DepthCrafterDemo(
-            unet_path=opts.unet_path,
-            pre_train_path=opts.pre_train_path,
-            cpu_offload=opts.cpu_offload,
-            device=opts.device,
-            vae_chunk_size=vae_chunk,
-        )
-        raw_disp = self.depth_estimater.infer(
-            frames_np,
-            opts.near,
-            opts.far,
-            opts.depth_inference_steps,
-            opts.depth_guidance_scale,
-            window_size=depth_win,
-            overlap=depth_ov,
-            return_raw_disp=True,
-            decode_chunk_size=vae_chunk,
-        ).cpu()
-        del self.depth_estimater
-        self.depth_estimater = None
-        gc.collect()
-        torch.cuda.empty_cache()
+        # 3 & 4. Depth estimation & alignment (6dof only; rotation_only uses exact depth-free homography)
+        depths_cpu: torch.Tensor | None = None
+        if is_rot_only:
+            print(
+                "==> [Stabilize] rotation_only mode: using exact depth-free Homography Bicubic "
+                "warping (skipping DepthCrafter completely)."
+            )
+            align_stats = {
+                "aligned": False,
+                "mode": "rotation_only_homography",
+                "depth_skipped": True,
+            }
+            (Path(opts.save_dir) / "depth_alignment.json").write_text(
+                json.dumps(align_stats, indent=2), encoding="utf-8"
+            )
+        else:
+            assert frames_np is not None
+            depth_win = (
+                min(int(opts.window_size), 48)
+                if opts.low_gpu_memory_mode
+                else int(opts.window_size)
+            )
+            depth_ov = min(int(opts.overlap), max(4, depth_win // 4))
+            vae_chunk = int(getattr(opts, "depth_vae_chunk_size", 0) or 0)
+            if vae_chunk <= 0:
+                vae_chunk = 2 if opts.low_gpu_memory_mode else 4
+            print(
+                f"==> [Stabilize] Running DepthCrafter on {n_frames} frames "
+                f"(window_size={depth_win}, overlap={depth_ov}, vae_chunk={vae_chunk})..."
+            )
+            self.depth_estimater = DepthCrafterDemo(
+                unet_path=opts.unet_path,
+                pre_train_path=opts.pre_train_path,
+                cpu_offload=opts.cpu_offload,
+                device=opts.device,
+                vae_chunk_size=vae_chunk,
+            )
+            raw_disp = self.depth_estimater.infer(
+                frames_np,
+                opts.near,
+                opts.far,
+                opts.depth_inference_steps,
+                opts.depth_guidance_scale,
+                window_size=depth_win,
+                overlap=depth_ov,
+                return_raw_disp=True,
+                decode_chunk_size=vae_chunk,
+            ).cpu()
+            del self.depth_estimater
+            self.depth_estimater = None
+            gc.collect()
+            torch.cuda.empty_cache()
 
-        # 4. Align DepthCrafter disparity to COLMAP sparse 3D scale (per-frame smooth IRLS in 6dof)
-        sparse_slice = (
-            pose_data.sparse_obs[start:end] if pose_data.sparse_obs is not None else None
-        )
-        if opts.stab_type == "6dof":
+            # Align DepthCrafter disparity to COLMAP sparse 3D scale (per-frame smooth IRLS)
+            sparse_slice = (
+                pose_data.sparse_obs[start:end] if pose_data.sparse_obs is not None else None
+            )
             depths_cpu, align_stats = align_disparity_to_colmap(
                 raw_disp,
                 sparse_slice,
@@ -860,18 +901,14 @@ class TrajCrafter:
                 f"median_rel_err={align_stats.get('median_rel_depth_error', -1):.3f} "
                 f"(global={align_stats.get('global_median_rel_depth_error', -1):.3f})"
             )
-        else:
-            d = raw_disp.clone() * 3900.0
-            d[d < 1e-5] = 1e-5
-            depths_cpu = (10000.0 / d).clip(opts.near, opts.far)
-            align_stats = {"aligned": False, "mode": "rotation_only"}
+            (Path(opts.save_dir) / "depth_alignment.json").write_text(
+                json.dumps(align_stats, indent=2), encoding="utf-8"
+            )
+            del raw_disp
 
-        (Path(opts.save_dir) / "depth_alignment.json").write_text(
-            json.dumps(align_stats, indent=2), encoding="utf-8"
-        )
-        del raw_disp
-
-        # 5. Forward point-cloud warping along stabilized camera trajectory at HD warp resolution
+        # 5. Stabilized warping at HD warp resolution
+        #    - rotation_only: exact depth-free Homography Bicubic Backward Warping (0% interior holes)
+        #    - 6dof: edge-aware depth upsampling + flying-pixel filtering + backward bicubic refinement
         #    Stores compact uint8 RGB + float16 mask/depth on CPU to keep host RAM low even at 1080p.
         pose_s_cpu = pose_data.pose_s[start:end].float()
         pose_t_cpu = pose_data.pose_t[start:end].float()
@@ -881,8 +918,8 @@ class TrajCrafter:
             )
         )
 
-        need_hd_reload = (warp_w, warp_h) != (proc_w, proc_h)
-        if need_hd_reload:
+        need_hd_reload = is_rot_only or ((warp_w, warp_h) != (proc_w, proc_h))
+        if need_hd_reload and frames_np is not None:
             del frames_np
             frames_np = None
             gc.collect()
@@ -890,13 +927,23 @@ class TrajCrafter:
         frames_u8 = torch.empty((n_frames, 3, warp_h, warp_w), dtype=torch.uint8)
         cond_u8 = torch.empty((n_frames, 3, warp_h, warp_w), dtype=torch.uint8)
         mask_f16 = torch.empty((n_frames, 1, warp_h, warp_w), dtype=torch.float16)
-        wdepth_f16 = torch.empty((n_frames, 1, warp_h, warp_w), dtype=torch.float16)
+        wdepth_f16: torch.Tensor | None = (
+            None
+            if is_rot_only
+            else torch.empty((n_frames, 1, warp_h, warp_w), dtype=torch.float16)
+        )
 
         # Blind 5x5 clean_points destroys fine foreground faces/glass; skip it whenever
         # depth-aware foreground protection or micro-pinhole prefilling is enabled.
         use_blind_clean = bool(opts.mask) and (not fg_protect) and (not do_prefill)
+        flying_removed_px = 0
+        warp_desc = (
+            f"Homography bicubic warping ({warp_w}x{warp_h})"
+            if is_rot_only
+            else f"6DoF warping ({warp_w}x{warp_h}, bicubic={do_bicubic_refine})"
+        )
 
-        for i in tqdm(range(n_frames), desc=f"Forward warping ({warp_w}x{warp_h})"):
+        for i in tqdm(range(n_frames), desc=warp_desc):
             if need_hd_reload:
                 im_path = pose_data.image_dir / names[i]
                 with Image.open(im_path) as im:
@@ -906,13 +953,6 @@ class TrajCrafter:
                     arr_u8 = np.asarray(im_rgb, dtype=np.uint8)
                 src_chw_u8 = torch.from_numpy(arr_u8.copy()).permute(2, 0, 1)
                 frames_u8[i] = src_chw_u8
-                f_i = src_chw_u8.unsqueeze(0).to(opts.device, dtype=torch.float32) / 127.5 - 1.0
-                d_i = F.interpolate(
-                    depths_cpu[i : i + 1].to(opts.device, dtype=torch.float32),
-                    size=(warp_h, warp_w),
-                    mode="bilinear",
-                    align_corners=False,
-                )
             else:
                 assert frames_np is not None
                 arr_f = frames_np[i]
@@ -920,42 +960,100 @@ class TrajCrafter:
                     np.clip(arr_f * 255.0 + 0.5, 0.0, 255.0).astype(np.uint8)
                 ).permute(2, 0, 1)
                 frames_u8[i] = src_chw_u8
-                f_i = (
-                    torch.from_numpy(arr_f).permute(2, 0, 1).unsqueeze(0).to(opts.device) * 2.0
-                    - 1.0
-                )
-                d_i = depths_cpu[i : i + 1].to(opts.device)
 
             ps_i = pose_s_cpu[i : i + 1].to(opts.device)
             pt_i = pose_t_cpu[i : i + 1].to(opts.device)
             k_i = K_warp_cpu[i : i + 1].to(opts.device)
-            w_frame, w_mask, w_depth, _ = self.funwarp.forward_warp(
-                f_i,
-                None,
-                d_i,
-                ps_i,
-                pt_i,
-                k_i,
-                None,
-                mask=use_blind_clean,
-                twice=False,
-                return_depth=True,
-            )
-            cond_u8[i] = (
-                ((w_frame[0] + 1.0) * 127.5 + 0.5).clamp(0.0, 255.0).to(torch.uint8).cpu()
-            )
-            mask_f16[i] = w_mask[0].detach().cpu().to(torch.float16)
-            assert w_depth is not None
-            wdepth_f16[i] = w_depth[0].detach().cpu().to(torch.float16)
 
-        del depths_cpu, pose_s_cpu, pose_t_cpu, K_warp_cpu
+            if is_rot_only:
+                f_01 = src_chw_u8.unsqueeze(0).to(opts.device, dtype=torch.float32) / 255.0
+                w_frame_01, w_mask = warp_frame_homography_bicubic(
+                    f_01, ps_i, pt_i, k_i, value_range=(0.0, 1.0)
+                )
+                cond_u8[i] = (
+                    (w_frame_01[0] * 255.0 + 0.5).clamp(0.0, 255.0).to(torch.uint8).cpu()
+                )
+                mask_f16[i] = w_mask[0].detach().cpu().to(torch.float16)
+            else:
+                assert depths_cpu is not None and wdepth_f16 is not None
+                if need_hd_reload:
+                    f_i = src_chw_u8.unsqueeze(0).to(opts.device, dtype=torch.float32) / 127.5 - 1.0
+                    d_i = upsample_depth_edge_aware(
+                        depths_cpu[i : i + 1].to(opts.device, dtype=torch.float32),
+                        (warp_h, warp_w),
+                    )
+                else:
+                    assert frames_np is not None
+                    f_i = (
+                        torch.from_numpy(frames_np[i])
+                        .permute(2, 0, 1)
+                        .unsqueeze(0)
+                        .to(opts.device)
+                        * 2.0
+                        - 1.0
+                    )
+                    d_i = depths_cpu[i : i + 1].to(opts.device)
+
+                src_mask1: torch.Tensor | None = None
+                if flying_thresh > 0.0:
+                    fly = compute_flying_pixel_mask(d_i, rel_grad_thresh=flying_thresh)
+                    flying_removed_px += int(fly.sum().item())
+                    src_mask1 = (~fly).to(d_i.dtype)
+
+                w_frame, w_mask, w_depth, _ = self.funwarp.forward_warp(
+                    f_i,
+                    src_mask1,
+                    d_i,
+                    ps_i,
+                    pt_i,
+                    k_i,
+                    None,
+                    mask=use_blind_clean,
+                    twice=False,
+                    return_depth=True,
+                    bicubic_refine=do_bicubic_refine,
+                )
+                cond_u8[i] = (
+                    ((w_frame[0] + 1.0) * 127.5 + 0.5).clamp(0.0, 255.0).to(torch.uint8).cpu()
+                )
+                mask_f16[i] = w_mask[0].detach().cpu().to(torch.float16)
+                assert w_depth is not None
+                wdepth_f16[i] = w_depth[0].detach().cpu().to(torch.float16)
+
+        if depths_cpu is not None:
+            del depths_cpu
+        del pose_s_cpu, pose_t_cpu, K_warp_cpu
         if frames_np is not None:
             del frames_np
         gc.collect()
         torch.cuda.empty_cache()
 
-        # 5b. Pre-fill isolated continuous-surface splatting micro-pinholes (e.g. oblique glass)
-        if do_prefill:
+        warp_stats = {
+            "stab_type": opts.stab_type,
+            "warp_method": "homography_bicubic" if is_rot_only else "6dof_forward_warp",
+            "warp_resolution": [warp_w, warp_h],
+            "bicubic_refine": bool(True if is_rot_only else do_bicubic_refine),
+            "edge_aware_depth_upsample": bool(not is_rot_only and (warp_w, warp_h) != (proc_w, proc_h)),
+            "flying_pixel_thresh": 0.0 if is_rot_only else flying_thresh,
+            "flying_pixels_filtered_ratio": (
+                0.0
+                if is_rot_only
+                else float(flying_removed_px) / float(max(1, n_frames * warp_h * warp_w))
+            ),
+            "raw_hole_ratio": float((mask_f16.float() < 0.5).float().mean().item()),
+        }
+        (Path(opts.save_dir) / "warp_stats.json").write_text(
+            json.dumps(warp_stats, indent=2), encoding="utf-8"
+        )
+        if not is_rot_only and flying_thresh > 0.0:
+            print(
+                f"==> [Stabilize] 6DoF warp complete: filtered "
+                f"{warp_stats['flying_pixels_filtered_ratio']*100:.3f}% flying pixels, "
+                f"raw_hole={warp_stats['raw_hole_ratio']*100:.2f}%"
+            )
+
+        # 5b. Pre-fill isolated continuous-surface splatting micro-pinholes (6dof only)
+        if do_prefill and wdepth_f16 is not None:
             cond_u8, mask_f16, wdepth_f16, prefill_stats = prefill_micro_pinholes(
                 cond_u8,
                 mask_f16,
@@ -975,9 +1073,14 @@ class TrajCrafter:
             )
 
         # 5c. Optional mild center crop & rescale to shrink extreme border holes before inpainting
-        cond_u8, mask_f16, wdepth_f16, crop_stats = center_crop_and_resize_video(
-            cond_u8, mask_f16, crop_ratio=crop_ratio, warped_depth=wdepth_f16
-        )
+        if wdepth_f16 is not None:
+            cond_u8, mask_f16, wdepth_f16, crop_stats = center_crop_and_resize_video(
+                cond_u8, mask_f16, crop_ratio=crop_ratio, warped_depth=wdepth_f16
+            )
+        else:
+            cond_u8, mask_f16, crop_stats = center_crop_and_resize_video(
+                cond_u8, mask_f16, crop_ratio=crop_ratio
+            )
         if crop_ratio > 0.0:
             print(
                 f"==> [Stabilize] Applied center crop_ratio={crop_ratio:.3f}: "
@@ -1028,9 +1131,13 @@ class TrajCrafter:
             cond_hi = cond_u8.permute(1, 0, 2, 3).contiguous()      # [3, N, H, W] uint8
             mask_hi = mask_f16.permute(1, 0, 2, 3).contiguous()     # [1, N, H, W] float16
             wdepth_hi = (
-                wdepth_f16.permute(1, 0, 2, 3).contiguous() if fg_protect else None
+                wdepth_f16.permute(1, 0, 2, 3).contiguous()
+                if (fg_protect and wdepth_f16 is not None)
+                else None
             )
-            del frames_u8, cond_u8, mask_f16, wdepth_f16
+            del frames_u8, cond_u8, mask_f16
+            if wdepth_f16 is not None:
+                del wdepth_f16
             gc.collect()
             torch.cuda.empty_cache()
 
@@ -1134,12 +1241,14 @@ class TrajCrafter:
             cond_hi_u8 = cond_u8.permute(1, 0, 2, 3).contiguous()
             mask_hi_f16 = mask_f16.permute(1, 0, 2, 3).contiguous()
             wdepth_hi_f16 = (
-                wdepth_f16.permute(1, 0, 2, 3).contiguous() if fg_protect else None
+                wdepth_f16.permute(1, 0, 2, 3).contiguous()
+                if (fg_protect and wdepth_f16 is not None)
+                else None
             )
         else:
             frames_hi_u8 = cond_hi_u8 = mask_hi_f16 = wdepth_hi_f16 = None
 
-        # Resize to diffusion resolution in mini-batches
+        # Resize to diffusion resolution in mini-batches (conservative mask + zero black bleed)
         frames_rs = torch.empty((n_frames, 3, sample_h, sample_w), dtype=torch.float32)
         cond_rs = torch.empty((n_frames, 3, sample_h, sample_w), dtype=torch.float32)
         mask_rs = torch.empty((n_frames, 1, sample_h, sample_w), dtype=torch.float32)
@@ -1151,16 +1260,16 @@ class TrajCrafter:
                 mode="bilinear",
                 align_corners=False,
             )
-            cond_rs[s:e] = F.interpolate(
+            c_rs, m_rs, _ = downsample_masked_video_and_mask(
                 cond_u8[s:e].float() / 255.0,
-                size=(sample_h, sample_w),
-                mode="bilinear",
-                align_corners=False,
+                mask_f16[s:e].float(),
+                (sample_h, sample_w),
             )
-            mask_rs[s:e] = F.interpolate(
-                mask_f16[s:e].float(), size=(sample_h, sample_w), mode="nearest"
-            )
-        del frames_u8, cond_u8, mask_f16, wdepth_f16
+            cond_rs[s:e] = c_rs * m_rs
+            mask_rs[s:e] = m_rs
+        del frames_u8, cond_u8, mask_f16
+        if wdepth_f16 is not None:
+            del wdepth_f16
 
         save_video(
             frames_rs.permute(0, 2, 3, 1),

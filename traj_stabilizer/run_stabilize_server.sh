@@ -52,6 +52,8 @@ OUT_MAX_RES="1280"            # HD warp & composite output long edge (1280=720p,
 FG_DEPTH_GAP="0.18"           # Depth gap threshold to protect closer foreground from mask bleed
 NO_FG_PROTECT="false"
 NO_PREFILL_PINHOLES="false"
+NO_BICUBIC_REFINE="false"
+FLYING_PIXEL_THRESH="0.08"    # Filter steep depth-ramp flying pixels before 6dof warp (0=off)
 DEPTH_WINDOW_SIZE=""
 DEPTH_OVERLAP=""
 DEPTH_VAE_CHUNK="0"
@@ -101,6 +103,8 @@ Options:
   --fg-depth-gap <float>          Relative depth threshold for foreground contour protection (default: 0.18)
   --no-fg-protect                 Disable depth-gated foreground contour protection
   --no-prefill-pinholes           Disable continuous-surface micro-pinhole prefilling after warping
+  --no-bicubic-refine             Disable backward bicubic refinement in 6dof warping
+  --flying-pixel-thresh <float>   Flying-pixel depth-ramp filter threshold (0=off, default: 0.08)
   --window-size <int>             Override DepthCrafter sliding window size
   --overlap <int>                 Override DepthCrafter sliding window overlap
   --depth-vae-chunk <int>         Override DepthCrafter VAE encode/decode frame chunk size (0=auto)
@@ -148,6 +152,8 @@ while [[ $# -gt 0 ]]; do
         --fg-depth-gap)               FG_DEPTH_GAP="$2"; shift 2 ;;
         --no-fg-protect)              NO_FG_PROTECT="true"; shift ;;
         --no-prefill-pinholes)        NO_PREFILL_PINHOLES="true"; shift ;;
+        --no-bicubic-refine)          NO_BICUBIC_REFINE="true"; shift ;;
+        --flying-pixel-thresh)        FLYING_PIXEL_THRESH="$2"; shift 2 ;;
         --window-size)                DEPTH_WINDOW_SIZE="$2"; shift 2 ;;
         --overlap)                    DEPTH_OVERLAP="$2"; shift 2 ;;
         --depth-vae-chunk)            DEPTH_VAE_CHUNK="$2"; shift 2 ;;
@@ -335,6 +341,7 @@ TC_CMD=(
     --crop_ratio "${CROP_RATIO}"
     --out_max_res "${OUT_MAX_RES}"
     --fg_depth_gap "${FG_DEPTH_GAP}"
+    --flying_pixel_thresh "${FLYING_PIXEL_THRESH}"
     --depth_vae_chunk_size "${DEPTH_VAE_CHUNK}"
     --propainter_root "${PROPAINTER_ROOT}"
     --propainter_scale "${PROPAINTER_SCALE}"
@@ -393,6 +400,9 @@ if [[ "${NO_FG_PROTECT}" == "true" ]]; then
 fi
 if [[ "${NO_PREFILL_PINHOLES}" == "true" ]]; then
     TC_CMD+=(--no_prefill_pinholes)
+fi
+if [[ "${NO_BICUBIC_REFINE}" == "true" ]]; then
+    TC_CMD+=(--no_bicubic_refine)
 fi
 if [[ -n "${DEPTH_WINDOW_SIZE}" ]]; then
     TC_CMD+=(--window_size "${DEPTH_WINDOW_SIZE}")

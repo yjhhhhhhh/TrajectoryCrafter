@@ -46,8 +46,13 @@ from models.stabilize_utils import (
     blend_warped_with_diffusion,
     blend_warped_with_inpaint,
     center_crop_and_resize_video,
+    compute_flying_pixel_mask,
     compute_foreground_protection_mask,
+    downsample_masked_video_and_mask,
+    prefill_holes_for_inpaint_input,
     prefill_micro_pinholes,
+    upsample_depth_edge_aware,
+    warp_frame_homography_bicubic,
 )
 
 
@@ -483,6 +488,8 @@ class TestProPainterStabilize(unittest.TestCase):
             self.assertAlmostEqual(defaults.fg_depth_gap, 0.18)
             self.assertFalse(defaults.no_fg_protect)
             self.assertFalse(defaults.no_prefill_pinholes)
+            self.assertFalse(defaults.no_bicubic_refine)
+            self.assertAlmostEqual(defaults.flying_pixel_thresh, 0.08)
             self.assertEqual(defaults.depth_vae_chunk_size, 0)
             self.assertEqual(defaults.blend_dilate_px, 1)
             self.assertEqual(defaults.blend_feather_px, 3)
@@ -508,6 +515,8 @@ class TestProPainterStabilize(unittest.TestCase):
                 "--fg_depth_gap", "0.22",
                 "--no_fg_protect",
                 "--no_prefill_pinholes",
+                "--no_bicubic_refine",
+                "--flying_pixel_thresh", "0.12",
                 "--depth_vae_chunk_size", "2",
                 "--propainter_scale", "0.75",
                 "--propainter_mask_dilate", "6",
@@ -526,6 +535,8 @@ class TestProPainterStabilize(unittest.TestCase):
             self.assertAlmostEqual(custom.fg_depth_gap, 0.22)
             self.assertTrue(custom.no_fg_protect)
             self.assertTrue(custom.no_prefill_pinholes)
+            self.assertTrue(custom.no_bicubic_refine)
+            self.assertAlmostEqual(custom.flying_pixel_thresh, 0.12)
             self.assertEqual(custom.depth_vae_chunk_size, 2)
             self.assertAlmostEqual(custom.propainter_scale, 0.75)
             self.assertEqual(custom.propainter_mask_dilate, 6)
@@ -754,6 +765,299 @@ class TestProPainterStabilize(unittest.TestCase):
         # High-frequency jitter heavily suppressed AND max rotation deviation stays compact
         self.assertLess(diag.output_angular_acceleration, diag.input_angular_acceleration * 0.05)
         self.assertLess(diag.rotation_max_deg, 3.0)
+
+    # ------------------------------------------------------------------
+    # 10. Phase-2: Conservative mask downsampling & zero black-bleed ProPainter input
+    # ------------------------------------------------------------------
+    def test_conservative_mask_downsampling_and_zero_black_bleed(self) -> None:
+        # 5:4 downsampling ratio (160x200 -> 128x160), identical to 1280x720 -> 1024x576
+        h_hi, w_hi = 160, 200
+        h_lo, w_lo = 128, 160
+        rgb_hi = torch.zeros((1, 3, h_hi, w_hi), dtype=torch.float32)
+        val_hi = torch.ones((1, 1, h_hi, w_hi), dtype=torch.float32)
+        dep_hi = torch.full((1, 1, h_hi, w_hi), 35.0, dtype=torch.float32)
+
+        # Bright sky (y < 79, z=35m) above dark hair (y >= 80, z=3.5m), separated by a 1px black slit at y=79
+        rgb_hi[:, 0, :79, :] = 0.50
+        rgb_hi[:, 1, :79, :] = 0.52
+        rgb_hi[:, 2, :79, :] = 0.55
+        rgb_hi[:, :, 80:, :] = 0.08
+        dep_hi[:, :, 80:, :] = 3.5
+
+        # 1px thin hair-crown disocclusion hole at y = 79 (pure black RGB=0)
+        val_hi[:, :, 79, :] = 0.0
+        rgb_hi[:, :, 79, :] = 0.0
+        dep_hi[:, :, 79, :] = 0.0
+
+        rgb_lo, val_lo, dep_lo = downsample_masked_video_and_mask(
+            rgb_hi, val_hi, (h_lo, w_lo), depth_b1hw=dep_hi
+        )
+        assert dep_lo is not None
+        # Every column MUST preserve the 1px slit as a hole (never dropped!)
+        hole_cols = (val_lo[0, 0] < 0.5).any(dim=0)
+        self.assertTrue(bool(hole_cols.all()), "Conservative downsampling dropped a 1px slit!")
+        # Valid sky pixels above the slit must have ZERO black bleed
+        sky_valid = (val_lo[0, 0, :60, :] > 0.5)
+        self.assertGreater(float(rgb_lo[0, 0, :60, :][sky_valid].min().item()), 0.495)
+
+        # Background-biased Push-Pull prefill must fill the slit with bright sky (~0.52),
+        # NOT pure black (0.0) and NOT dark hair (0.08), while leaving valid pixels bit-exact.
+        fg_prot = compute_foreground_protection_mask(
+            val_lo, dep_lo, protect_radius=6, fg_depth_gap=0.18
+        )
+        prefilled = prefill_holes_for_inpaint_input(
+            rgb_lo, val_lo, fg_protect_b1hw=fg_prot, smooth_passes=2
+        )
+        is_hole_lo = val_lo[0, 0] < 0.5
+        is_valid_lo = ~is_hole_lo
+        # Valid pixels (sky + hair) must be bit-exact untouched
+        valid_diff = (prefilled[0, :, is_valid_lo] - rgb_lo[0, :, is_valid_lo]).abs().max()
+        self.assertLess(float(valid_diff.item()), 1e-6)
+        # Hole slit must be bright sky (> 0.45), zero black bleed or dark hair bleed
+        slit_vals = prefilled[0, :, is_hole_lo]
+        self.assertGreater(float(slit_vals.min().item()), 0.45)
+
+        # Verify end-to-end written PNGs inside run_propainter_inpainting have zero black in the slit
+        warped_cthw = rgb_hi.permute(1, 0, 2, 3).contiguous()  # [3, 1, 160, 200]
+        valid_cthw = val_hi.permute(1, 0, 2, 3).contiguous()
+        depth_cthw = dep_hi.permute(1, 0, 2, 3).contiguous()
+        self._set_env("MOCK_PP_MAX_WIDTH", "99999")
+        self._set_env("MOCK_PP_MAX_SUBVIDEO", "99999")
+        self._set_env("MOCK_PP_RECORD_JSON", None)
+        work_dir = self.tmp_dir / "_pp_bleed_check"
+        cfg = ProPainterRunConfig(
+            propainter_root=self.mock_root,
+            scale=1.0,
+            max_inpaint_res=160,  # forces 200x160 -> 160x128 downsampling
+            mask_dilate=1,
+            subvideo_length=16,
+            neighbor_length=6,
+            ref_stride=6,
+            chunk_core_frames=10,
+            chunk_context_frames=2,
+            keep_attempts=True,
+        )
+        out_pp, meta_pp = run_propainter_inpainting(
+            warped_cthw, valid_cthw, work_dir=work_dir, cfg=cfg, warped_depth_highres=depth_cthw
+        )
+        self.assertTrue(meta_pp["conservative_mask_downsample"])
+        self.assertTrue(meta_pp["prefill_inpaint_input"])
+        self.assertEqual(tuple(out_pp.shape), (3, 1, h_lo, w_lo))
+
+        # Inspect actual PNGs fed to ProPainter
+        in_vid_png = sorted((work_dir / "attempts").rglob("video/00000.png"))[0]
+        in_msk_png = sorted((work_dir / "attempts").rglob("mask/00000.png"))[0]
+        arr_rgb = np.asarray(Image.open(in_vid_png).convert("RGB"))
+        arr_msk = np.asarray(Image.open(in_msk_png).convert("L"))
+        # Mask covers every column of the 1px slit and never eats into dark hair below
+        self.assertTrue(bool((arr_msk > 127).any(axis=0).all()))
+        # Inside the masked slit, written input RGB must be bright sky (>110), zero pure black!
+        slit_rgb = arr_rgb[arr_msk > 127]
+        self.assertGreater(int(slit_rgb.min()), 110)
+
+    # ------------------------------------------------------------------
+    # 11. Phase-2: Edge-aware depth upsampling, flying-pixel filter & speck-free fg_protect
+    # ------------------------------------------------------------------
+    def test_edge_aware_depth_flying_pixels_and_speck_free_fg_protect(self) -> None:
+        # (a) Edge-aware depth upsampling across sharp 3.5m | 35.0m step (48x64 -> 60x80)
+        d_lo = torch.full((1, 1, 48, 64), 35.0, dtype=torch.float32)
+        d_lo[:, :, :, :32] = 3.5
+        d_hi = upsample_depth_edge_aware(d_lo, (60, 80), edge_rel_thresh=0.08)
+        self.assertEqual(tuple(d_hi.shape), (1, 1, 60, 80))
+        # No hallucinated mid-depth pixels (between 4m and 30m) anywhere!
+        mid_depth = (d_hi > 4.0) & (d_hi < 30.0)
+        self.assertEqual(int(mid_depth.sum().item()), 0)
+
+        # (b) Flying-pixel filter distinguishes sloped ramps from sharp steps, thin poles & oblique planes
+        d_test = torch.full((1, 1, 32, 64), 35.0, dtype=torch.float32)
+        # Sharp step on rows 0..7: [3.5 | 35.0] -> zero flying pixels
+        d_test[0, 0, :8, :20] = 3.5
+        # 3px sloped ramp on rows 10..17: 3.5 -> 6.2 -> 11.1 -> 19.7 -> 35.0
+        d_test[0, 0, 10:18, :20] = 3.5
+        d_test[0, 0, 10:18, 20] = 6.2
+        d_test[0, 0, 10:18, 21] = 11.1
+        d_test[0, 0, 10:18, 22] = 19.7
+        # Thin 1px foreground pole at x=45 on rows 0..7 -> must NOT be flagged
+        d_test[0, 0, :8, 45] = 3.5
+        # Smooth oblique plane on rows 22..31 (~2% per pixel) -> must NOT be flagged
+        oblique = 10.0 * (1.02 ** torch.arange(64, dtype=torch.float32))
+        d_test[0, 0, 22:32, :] = oblique.view(1, -1)
+
+        fly = compute_flying_pixel_mask(d_test, rel_grad_thresh=0.08)
+        # Sharp step edge has zero flying pixels
+        self.assertFalse(bool(fly[0, 0, 2:6, 18:23].any()))
+        # All 3 ramp interior pixels are detected as flying pixels; endpoints 19 and 23 are kept
+        self.assertTrue(bool(fly[0, 0, 12:16, 20:23].all()))
+        self.assertFalse(bool(fly[0, 0, 12:16, 19].any()))
+        self.assertFalse(bool(fly[0, 0, 12:16, 23].any()))
+        # Thin 1px pole is preserved
+        self.assertFalse(bool(fly[0, 0, 2:6, 45].any()))
+        # Smooth oblique plane is preserved
+        self.assertFalse(bool(fly[0, 0, 25:30, 5:58].any()))
+
+        # (c) Speck-free foreground protection drops isolated 1x1 & 2x2 islands in holes
+        h, w = 48, 64
+        valid = torch.ones((1, 1, h, w), dtype=torch.float32)
+        depth = torch.full((1, 1, h, w), 35.0, dtype=torch.float32)
+        depth[:, :, :, :20] = 3.5       # solid foreground object
+        valid[:, :, :, 20:32] = 0.0     # wide disocclusion gap
+        depth[:, :, :, 20:32] = 0.0
+        # Plant a 1x1 stray speck at (12, 25) and a 2x2 stray speck at (30:32, 25:27)
+        valid[:, :, 12, 25] = 1.0
+        depth[:, :, 12, 25] = 6.0
+        valid[:, :, 30:32, 25:27] = 1.0
+        depth[:, :, 30:32, 25:27] = 6.0
+
+        fg = compute_foreground_protection_mask(
+            valid, depth, protect_radius=8, fg_depth_gap=0.18, filter_specks=True
+        )
+        # Isolated stray specks MUST NOT be protected
+        self.assertFalse(bool(fg[0, 0, 12, 25]))
+        self.assertFalse(bool(fg[0, 0, 30:32, 25:27].any()))
+        # Solid foreground edge x=19 MUST remain 100% protected across full height
+        self.assertTrue(bool(fg[0, 0, :, 19].all()))
+
+    # ------------------------------------------------------------------
+    # 12. Phase-2: Backward bicubic refinement & depth-free Homography verification
+    # ------------------------------------------------------------------
+    def test_warper_bicubic_refine_and_homography_pure_rotation(self) -> None:
+        # Import Warper with lightweight stubs if optional packages (cv2/scipy/skimage/decord) are absent
+        stubs_added: list[str] = []
+        for mod_name in (
+            "cv2",
+            "scipy",
+            "scipy.interpolate",
+            "skimage",
+            "skimage.io",
+            "decord",
+            "torchvision",
+            "tqdm",
+        ):
+            if mod_name not in sys.modules:
+                try:
+                    importlib.import_module(mod_name)
+                except Exception:
+                    stub = types.ModuleType(mod_name)
+                    if mod_name == "scipy.interpolate":
+                        stub.UnivariateSpline = object
+                        stub.interp1d = object
+                    elif mod_name == "decord":
+                        stub.VideoReader = object
+                        stub.cpu = lambda x=0: x
+                    elif mod_name == "tqdm":
+                        stub.tqdm = lambda it, **kw: it
+                    sys.modules[mod_name] = stub
+                    stubs_added.append(mod_name)
+
+        try:
+            sys.modules.pop("models.utils", None)
+            utils_mod = importlib.import_module("models.utils")
+            Warper = utils_mod.Warper
+
+            h, w = 96, 128
+            yi, xi = torch.meshgrid(
+                torch.arange(h, dtype=torch.float32),
+                torch.arange(w, dtype=torch.float32),
+                indexing="ij",
+            )
+            # Crisp realistic 3-6px fine texture (similar to glasses rims, eyes, text & mullions)
+            # plus smooth shading so both alignment and high-frequency sharpness are tested.
+            fine_grid = ((xi.long() // 3 + yi.long() // 3) % 2).float()
+            fine_stripes = 0.5 + 0.5 * torch.sin(xi * (2.0 * np.pi / 4.5)) * torch.cos(
+                yi * (2.0 * np.pi / 4.5)
+            )
+            r = 0.20 + 0.55 * fine_grid + 0.15 * (xi / w)
+            g = 0.15 + 0.60 * fine_stripes + 0.15 * (yi / h)
+            b = 0.20 + 0.50 * (1.0 - fine_grid) + 0.15 * ((xi + yi) / (h + w))
+            img_01 = torch.stack([r, g, b], dim=0).unsqueeze(0).clamp(0.0, 1.0)
+            img_m11 = img_01 * 2.0 - 1.0
+
+            K = torch.tensor(
+                [[[110.0, 0.0, w / 2.0], [0.0, 110.0, h / 2.0], [0.0, 0.0, 1.0]]],
+                dtype=torch.float32,
+            )
+            pose_s = torch.eye(4, dtype=torch.float32).unsqueeze(0)
+
+            def _rot_mat(yaw_deg: float, pitch_deg: float, roll_deg: float) -> torch.Tensor:
+                cy, sy = np.cos(np.deg2rad(yaw_deg)), np.sin(np.deg2rad(yaw_deg))
+                cp, sp = np.cos(np.deg2rad(pitch_deg)), np.sin(np.deg2rad(pitch_deg))
+                cr, sr = np.cos(np.deg2rad(roll_deg)), np.sin(np.deg2rad(roll_deg))
+                Ry = np.array([[cy, 0, sy], [0, 1, 0], [-sy, 0, cy]])
+                Rx = np.array([[1, 0, 0], [0, cp, -sp], [0, sp, cp]])
+                Rz = np.array([[cr, -sr, 0], [sr, cr, 0], [0, 0, 1]])
+                return torch.from_numpy((Rz @ Rx @ Ry).astype(np.float32))
+
+            def _grad_mag(x_bchw: torch.Tensor) -> float:
+                gx = (x_bchw[:, :, :, 1:] - x_bchw[:, :, :, :-1]).abs().mean()
+                gy = (x_bchw[:, :, 1:, :] - x_bchw[:, :, :-1, :]).abs().mean()
+                return float((gx + gy).item() * 0.5)
+
+            warper = Warper(device="cpu")
+
+            # (1) Pure rotation: Homography Bicubic MUST match Warper + have 0% interior holes + high sharpness
+            pose_rot = torch.eye(4, dtype=torch.float32).unsqueeze(0)
+            pose_rot[0, :3, :3] = _rot_mat(2.5, -1.5, 1.2)
+            depth_const = torch.full((1, 1, h, w), 10.0, dtype=torch.float32)
+
+            h_warp, h_mask = warp_frame_homography_bicubic(
+                img_01, pose_s, pose_rot, K, value_range=(0.0, 1.0)
+            )
+            w_splat, w_mask_s, _, _ = warper.forward_warp(
+                img_m11, None, depth_const, pose_s, pose_rot, K, None, return_depth=True, bicubic_refine=False
+            )
+            w_bicub, w_mask_b, _, _ = warper.forward_warp(
+                img_m11, None, depth_const, pose_s, pose_rot, K, None, return_depth=True, bicubic_refine=True
+            )
+            w_splat_01 = (w_splat + 1.0) * 0.5
+            w_bicub_01 = (w_bicub + 1.0) * 0.5
+
+            # Strictly 0.000% interior holes for Homography Bicubic (check central 70% box)
+            self.assertTrue(bool((h_mask[:, :, 16:-16, 20:-20] > 0.5).all()))
+            # Exact geometric match between Homography Bicubic and Warper bicubic refinement!
+            common = (h_mask > 0.5) & (w_mask_b > 0.5)
+            common[:, :, :16, :] = False
+            common[:, :, -16:, :] = False
+            common[:, :, :, :20] = False
+            common[:, :, :, -20:] = False
+            diff_hb = (h_warp - w_bicub_01).abs()[common.expand_as(h_warp)].mean()
+            self.assertLess(float(diff_hb.item()), 0.003)
+
+            # Sharpness check: both Homography Bicubic & Warper bicubic_refine MUST beat bilinear splatting
+            in_grad = _grad_mag(img_01[:, :, 16:-16, 20:-20])
+            splat_grad = _grad_mag(w_splat_01[:, :, 16:-16, 20:-20])
+            bicub_grad = _grad_mag(w_bicub_01[:, :, 16:-16, 20:-20])
+            homo_grad = _grad_mag(h_warp[:, :, 16:-16, 20:-20])
+            self.assertGreater(homo_grad / in_grad, 0.92)
+            self.assertGreater(bicub_grad / in_grad, 0.92)
+            self.assertGreater(bicub_grad, splat_grad * 1.10)
+
+            # (2) 6DoF translation + rotation: bicubic_refine beats bilinear splatting cleanly
+            pose_6dof = pose_rot.clone()
+            pose_6dof[0, :3, 3] = torch.tensor([0.12, -0.06, 0.04], dtype=torch.float32)
+            w6_splat, _, _, _ = warper.forward_warp(
+                img_m11, None, depth_const, pose_s, pose_6dof, K, None, return_depth=True, bicubic_refine=False
+            )
+            w6_bicub, _, _, _ = warper.forward_warp(
+                img_m11, None, depth_const, pose_s, pose_6dof, K, None, return_depth=True, bicubic_refine=True
+            )
+            self.assertGreater(
+                _grad_mag(((w6_bicub + 1.0) * 0.5)[:, :, 16:-16, 20:-20]),
+                _grad_mag(((w6_splat + 1.0) * 0.5)[:, :, 16:-16, 20:-20]) * 1.10,
+            )
+
+            # (3) Identity pose recovers exact source pixels
+            id_h, id_hm = warp_frame_homography_bicubic(img_01, pose_s, pose_s, K)
+            self.assertTrue(bool((id_hm > 0.5).all()))
+            self.assertLess(float((id_h - img_01).abs().max().item()), 1e-5)
+
+            id_w, _, _, _ = warper.forward_warp(
+                img_m11, None, depth_const, pose_s, pose_s, K, None, return_depth=True, bicubic_refine=True
+            )
+            self.assertLess(float((((id_w + 1.0) * 0.5) - img_01).abs().max().item()), 1e-5)
+        finally:
+            sys.modules.pop("models.utils", None)
+            for mod_name in stubs_added:
+                sys.modules.pop(mod_name, None)
 
 
 if __name__ == "__main__":

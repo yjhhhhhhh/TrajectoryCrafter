@@ -355,32 +355,43 @@ def run_propainter_inpainting(
     else:
         base_w, base_h = w_hi, h_hi
 
-    # Prepare mask & depth at base resolution for ProPainter input
+    from models.stabilize_utils import (
+        compute_foreground_protection_mask,
+        downsample_masked_video_and_mask,
+        prefill_holes_for_inpaint_input,
+    )
+
+    # Prepare mask & depth at base resolution using strictly conservative hole pooling
+    # so thin 1-2px disocclusion slits are never dropped when downsampling (e.g. 720p -> 576p).
     if (base_h, base_w) != (h_hi, w_hi):
-        valid_base = F.interpolate(
-            valid_mask_highres.permute(1, 0, 2, 3).float(),
-            size=(base_h, base_w),
-            mode="nearest",
-        ).permute(1, 0, 2, 3)
+        hole_hi = (valid_mask_highres.permute(1, 0, 2, 3).float() < 0.5).float()
+        hole_area = F.interpolate(hole_hi, size=(base_h, base_w), mode="area")
+        valid_base = (hole_area <= 1e-4).float().permute(1, 0, 2, 3).contiguous()
         depth_base = (
-            F.interpolate(
-                warped_depth_highres.permute(1, 0, 2, 3).float(),
-                size=(base_h, base_w),
-                mode="nearest",
-            ).permute(1, 0, 2, 3)
+            (
+                F.interpolate(
+                    warped_depth_highres.permute(1, 0, 2, 3).float(),
+                    size=(base_h, base_w),
+                    mode="nearest",
+                )
+                * valid_base.permute(1, 0, 2, 3)
+            )
+            .permute(1, 0, 2, 3)
+            .contiguous()
             if warped_depth_highres is not None
             else None
         )
     else:
-        valid_base = valid_mask_highres
+        valid_base = (valid_mask_highres.float() > 0.5).float()
         depth_base = warped_depth_highres
 
+    fg_gap = float(getattr(cfg, "fg_depth_gap", 0.18))
     # Convert TrajectoryCrafter valid mask (1=valid, 0=hole) -> ProPainter mask (255=hole, 0=known)
     pp_masks = valid_mask_to_propainter_masks(
         valid_base,
         dilate_px=int(cfg.mask_dilate),
         warped_depth_highres=depth_base,
-        fg_depth_gap=float(getattr(cfg, "fg_depth_gap", 0.18)),
+        fg_depth_gap=fg_gap,
     )
     raw_hole_ratio = float((valid_base.float() < 0.5).float().mean().item())
     dilated_hole_ratio = float((pp_masks > 127).mean())
@@ -452,15 +463,53 @@ def run_propainter_inpainting(
             chunk_vid_dir.mkdir(parents=True, exist_ok=True)
             chunk_msk_dir.mkdir(parents=True, exist_ok=True)
 
-            # Write PNG sequence for [work_start, work_end) at base resolution
-            for local_i, global_i in enumerate(range(chunk.work_start, chunk.work_end)):
-                fname = f"{local_i:05d}.png"
-                _save_uint8_rgb_png(
-                    warped_highres[:, global_i],
-                    chunk_vid_dir / fname,
-                    size_wh=(base_w, base_h),
+            # Write PNG sequence for [work_start, work_end) at base resolution using:
+            # 1. Mask-normalized RGB downsampling (zero black-hole bleed into valid neighbors)
+            # 2. Background-biased Push-Pull hole prefill in RGB PNGs (eliminates pure-black
+            #    (0,0,0) contamination inside ProPainter RAFT/CNN layers while keeping mask==255).
+            protect_r = max(int(cfg.mask_dilate) + 3, 6)
+            write_batch = 16
+            for local_s in range(0, chunk.work_len, write_batch):
+                local_e = min(local_s + write_batch, chunk.work_len)
+                g_s = chunk.work_start + local_s
+                g_e = chunk.work_start + local_e
+
+                rgb_b = warped_highres[:, g_s:g_e].permute(1, 0, 2, 3).detach().cpu().float()
+                if src_is_u8:
+                    rgb_b = rgb_b / 255.0
+                val_hi_b = valid_mask_highres[:, g_s:g_e].permute(1, 0, 2, 3).detach().cpu().float()
+
+                if (base_h, base_w) != (h_hi, w_hi):
+                    rgb_base_b, val_base_b, _ = downsample_masked_video_and_mask(
+                        rgb_b, val_hi_b, (base_h, base_w)
+                    )
+                else:
+                    rgb_base_b = rgb_b
+                    val_base_b = (val_hi_b > 0.5).float()
+
+                fg_prot_b = None
+                if depth_base is not None:
+                    dep_b = depth_base[:, g_s:g_e].permute(1, 0, 2, 3).detach().cpu().float()
+                    fg_prot_b = compute_foreground_protection_mask(
+                        val_base_b,
+                        dep_b,
+                        protect_radius=protect_r,
+                        fg_depth_gap=fg_gap,
+                    )
+
+                rgb_clean_b = prefill_holes_for_inpaint_input(
+                    rgb_base_b,
+                    val_base_b,
+                    fg_protect_b1hw=fg_prot_b,
+                    smooth_passes=2,
                 )
-                Image.fromarray(pp_masks[global_i], mode="L").save(chunk_msk_dir / fname)
+
+                for offset in range(local_e - local_s):
+                    local_i = local_s + offset
+                    global_i = g_s + offset
+                    fname = f"{local_i:05d}.png"
+                    _save_uint8_rgb_png(rgb_clean_b[offset], chunk_vid_dir / fname, size_wh=None)
+                    Image.fromarray(pp_masks[global_i], mode="L").save(chunk_msk_dir / fname)
 
             cmd = [
                 python_exe,
@@ -582,6 +631,8 @@ def run_propainter_inpainting(
                 "scale": scale,
                 "mask_dilate": int(cfg.mask_dilate),
                 "depth_fg_protect": bool(depth_base is not None),
+                "conservative_mask_downsample": True,
+                "prefill_inpaint_input": True,
                 "subvideo_length": subvid_len,
                 "neighbor_length": neigh_len,
                 "ref_stride": ref_stride,
