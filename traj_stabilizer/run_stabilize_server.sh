@@ -41,6 +41,11 @@ GSAM2_CKPT_DIR="${CKPT_DIR}/Grounded-SAM-2"
 GSAM2_CHECKPOINT=""
 GSAM2_CONFIG=""
 GSAM2_GROUNDING_MODEL=""      # Empty = auto-detect local HF dir under GSAM2_CKPT_DIR or HF hub
+MATANYONE_ROOT=""             # Empty = auto-detect sibling MatAnyone / MatAnyone2 next to ProPainter
+MATANYONE_PYTHON=""           # Empty = auto-detect active python or isolated matanyone env
+MATANYONE_CKPT=""             # Empty = auto-detect pretrained_models/matanyone.pth or checkpoints/MatAnyone/
+MATANYONE_MAX_SIZE="1080"
+NO_MATANYONE="false"
 CONDA_ENV_SEARCH_ROOT="/Data/yanjiahui/conda_envs"
 
 export HF_HOME="${DATA_ROOT}/hf_cache"
@@ -61,12 +66,14 @@ FG_PROMPT="person"            # Grounded-SAM-2 text prompt (default: "person")
 GSAM2_STEP="20"
 GSAM2_BOX_THRESH="0.35"
 GSAM2_TEXT_THRESH="0.25"
-GSAM2_MAX_SIDE="1024"
+GSAM2_MAX_SIDE="0"            # 0 = full original resolution for crisp SAM2 boundaries
 COLMAP_MASK_DILATE="8"
-FG_BG_DILATE="10"
-FG_SHADOW_PX="16"
-FG_MATTE_RADIUS="4"
+FG_BG_DILATE="2"              # Tight 2px background removal (avoids wide blurry ProPainter halo)
+FG_SHADOW_PX="8"              # Tight 8px downward foot contact-shadow band
+FG_MATTE_RADIUS="2"           # Tight 2px RGB Guided-Filter matting (when MatAnyone is off)
 FG_OCCL_MARGIN="0.25"
+FG_MIN_AREA_RATIO="0.005"     # Auto-filter distant background pedestrians (<0.5% screen area)
+FG_MAX_LOCAL_DEPTH_RATIO="0.80" # Auto-filter distant people & glass reflections (depth ~= bg)
 EXTERNAL_FG_MASK_DIR=""
 INPAINT_BACKEND="propainter"  # "propainter" (default, fast & sharp) or "diffusion" (legacy 5B)
 CROP_RATIO="0.0"              # 0.0 = no crop; e.g. 0.06 removes ~3% per side to shrink extreme holes
@@ -154,13 +161,20 @@ Options:
   --gsam2-config <yaml>           Optional explicit SAM2 Hydra config path
   --gsam2-grounding-model <path>  Optional local GroundingDINO HF dir or model ID
   --gsam2-step <int>              Keyframe re-detection stride for SAM2 tracking (default: 20)
-  --gsam2-max-side <int>          Max image long edge passed to SAM2 tracker (default: 1024)
+  --gsam2-max-side <int>          Max image long edge passed to SAM2 tracker (0=full res default)
   --colmap-mask-dilate <px>       Foreground exclusion dilation (px) for GLOMAP/COLMAP SIFT (default: 8)
   --fg-mask-dir <dir>             Reuse precomputed aligned foreground binary masks (skips SAM2)
-  --fg-bg-dilate <px>             Foreground removal dilation (px) on static BG before warp (default: 10)
-  --fg-shadow-px <px>             Downward foot contact-shadow band in px (0=off, default: 16)
-  --fg-matte-radius <px>          RGB Guided-Filter alpha matting radius (default: 4)
+  --fg-bg-dilate <px>             Foreground removal dilation (px) on static BG before warp (default: 2)
+  --fg-shadow-px <px>             Downward foot contact-shadow band in px (0=off, default: 8)
+  --fg-matte-radius <px>          Tight RGB Guided-Filter alpha matting radius (default: 2)
   --fg-occl-margin <float>        Static-in-front-of-dynamic occlusion depth margin (default: 0.25)
+  --fg-min-area <float>           Min screen-area ratio to keep a SAM2 subject (default: 0.005)
+  --fg-max-depth-ratio <float>    Max instance/surrounding-BG depth ratio to keep (default: 0.80)
+  --matanyone-root <dir>          Optional pq-yang/MatAnyone repo for hair-strand video matting
+  --matanyone-python <python>     Optional Python binary for MatAnyone
+  --matanyone-ckpt <pth>          Optional explicit MatAnyone checkpoint path
+  --matanyone-max-size <int>      MatAnyone --max_size short-side cap (default: 1080)
+  --no-matanyone                  Disable MatAnyone even if auto-detected
   --start-frame <int>             Start frame index (default: 0)
   --num-frames <int>              Number of frames to process (default: all frames)
   --stride <int>                  Frame extraction stride from video (default: 1)
@@ -230,6 +244,13 @@ while [[ $# -gt 0 ]]; do
         --fg-shadow-px)               FG_SHADOW_PX="$2"; shift 2 ;;
         --fg-matte-radius)            FG_MATTE_RADIUS="$2"; shift 2 ;;
         --fg-occl-margin)             FG_OCCL_MARGIN="$2"; shift 2 ;;
+        --fg-min-area)                FG_MIN_AREA_RATIO="$2"; shift 2 ;;
+        --fg-max-depth-ratio)         FG_MAX_LOCAL_DEPTH_RATIO="$2"; shift 2 ;;
+        --matanyone-root)             MATANYONE_ROOT="$2"; shift 2 ;;
+        --matanyone-python)           MATANYONE_PYTHON="$2"; shift 2 ;;
+        --matanyone-ckpt)             MATANYONE_CKPT="$2"; shift 2 ;;
+        --matanyone-max-size)         MATANYONE_MAX_SIZE="$2"; shift 2 ;;
+        --no-matanyone)               NO_MATANYONE="true"; shift ;;
         --start-frame)                START_FRAME="$2"; shift 2 ;;
         --num-frames)                 NUM_FRAMES="$2"; shift 2 ;;
         --stride)                     EXTRACT_STRIDE="$2"; shift 2 ;;
@@ -298,6 +319,36 @@ if [[ -z "${GSAM2_ROOT}" ]]; then
     if [[ -z "${GSAM2_ROOT}" ]]; then
         GSAM2_ROOT="${SIBLING_GSAM2}"
     fi
+fi
+
+# Resolve optional sibling MatAnyone / MatAnyone2 directory next to ProPainter if not explicitly set.
+if [[ "${FG_DECOUPLE}" == "true" && "${NO_MATANYONE}" != "true" && -z "${MATANYONE_ROOT}" ]]; then
+    PP_PARENT="$(dirname "${PROPAINTER_ROOT}")"
+    for cand in \
+        "${PP_PARENT}/MatAnyone" \
+        "${PP_PARENT}/MatAnyone2" \
+        "${DATA_ROOT}/MatAnyone" \
+        "${DATA_ROOT}/MatAnyone2" \
+        "${HOME}/preprocess/MatAnyone" \
+        "${HOME}/preprocess/MatAnyone2"; do
+        if [[ -f "${cand}/inference_matanyone.py" || -f "${cand}/inference_matanyone2.py" ]]; then
+            MATANYONE_ROOT="${cand}"
+            break
+        fi
+    done
+fi
+
+if [[ "${FG_DECOUPLE}" == "true" && "${NO_MATANYONE}" != "true" && -n "${MATANYONE_ROOT}" && -z "${MATANYONE_CKPT}" ]]; then
+    for cand in \
+        "${CKPT_DIR}/MatAnyone/matanyone2.pth" \
+        "${CKPT_DIR}/MatAnyone/matanyone.pth" \
+        "${MATANYONE_ROOT}/pretrained_models/matanyone2.pth" \
+        "${MATANYONE_ROOT}/pretrained_models/matanyone.pth"; do
+        if [[ -f "${cand}" ]]; then
+            MATANYONE_CKPT="${cand}"
+            break
+        fi
+    done
 fi
 
 # Pin the active Python interpreter (e.g. trajcrafter conda env) before discovering COLMAP / GLOMAP.
@@ -455,8 +506,13 @@ echo " Backend     : ${INPAINT_BACKEND}"
 echo " Out Max Res : ${OUT_MAX_RES}"
 echo " Crop Ratio  : ${CROP_RATIO}"
 if [[ "${FG_DECOUPLE}" == "true" ]]; then
-    echo " FG Decouple : on (prompt=\"${FG_PROMPT}\", bg_dilate=${FG_BG_DILATE}px, shadow=${FG_SHADOW_PX}px, matte=${FG_MATTE_RADIUS}px)"
-    echo " GroundSAM2  : ${GSAM2_ROOT} (python=${GSAM2_PYTHON:-auto})"
+    echo " FG Decouple : on (prompt=\"${FG_PROMPT}\", bg_dilate=${FG_BG_DILATE}px, shadow=${FG_SHADOW_PX}px, min_area=${FG_MIN_AREA_RATIO})"
+    echo " GroundSAM2  : ${GSAM2_ROOT} (max_side=${GSAM2_MAX_SIDE}, python=${GSAM2_PYTHON:-auto})"
+    if [[ "${NO_MATANYONE}" != "true" && -n "${MATANYONE_ROOT}" ]]; then
+        echo " MatAnyone   : ${MATANYONE_ROOT} (ckpt=${MATANYONE_CKPT:-auto}, max_size=${MATANYONE_MAX_SIZE})"
+    else
+        echo " MatAnyone   : off (using tight ${FG_MATTE_RADIUS}px Guided-Filter matting)"
+    fi
 else
     echo " FG Decouple : off"
 fi
@@ -625,9 +681,22 @@ else
         --fg_shadow_px "${FG_SHADOW_PX}"
         --fg_matte_radius "${FG_MATTE_RADIUS}"
         --fg_occl_depth_margin "${FG_OCCL_MARGIN}"
+        --fg_min_area_ratio "${FG_MIN_AREA_RATIO}"
+        --fg_max_local_depth_ratio "${FG_MAX_LOCAL_DEPTH_RATIO}"
     )
     if [[ -n "${EXTERNAL_FG_MASK_DIR}" ]]; then
         TC_CMD+=(--fg_mask_dir "${EXTERNAL_FG_MASK_DIR}")
+    fi
+    if [[ "${NO_MATANYONE}" == "true" ]]; then
+        TC_CMD+=(--no_matanyone)
+    elif [[ -n "${MATANYONE_ROOT}" ]]; then
+        TC_CMD+=(--matanyone_root "${MATANYONE_ROOT}" --matanyone_max_size "${MATANYONE_MAX_SIZE}")
+        if [[ -n "${MATANYONE_PYTHON}" ]]; then
+            TC_CMD+=(--matanyone_python "${MATANYONE_PYTHON}")
+        fi
+        if [[ -n "${MATANYONE_CKPT}" ]]; then
+            TC_CMD+=(--matanyone_ckpt "${MATANYONE_CKPT}")
+        fi
     fi
 fi
 if [[ -n "${DEPTH_WINDOW_SIZE}" ]]; then

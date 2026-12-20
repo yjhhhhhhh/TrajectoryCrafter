@@ -179,9 +179,12 @@ CUDA_VISIBLE_DEVICES=0 python inference.py \
 | `--no-fg-decouple` | 关闭（默认开启） | 关闭 Grounded-SAM-2 前背景分离与分层合成，回退至单层 6-DoF 防抖 |
 | `--gsam2-root` | ProPainter 同级 `Grounded-SAM-2` | Grounded-SAM-2 仓库根目录（含 `sam2/` 与 `checkpoints/`） |
 | `--gsam2-python` | 自动探测 | 指定运行 Grounded-SAM-2 的 Python 解释器（默认先检测当前 `trajcrafter` 环境，缺依赖则自动搜索独立 conda 环境） |
-| `--fg-bg-dilate` | `10` | 纯静态背景重投影前对前景 Mask 外扩抹除的像素半径（清除发丝外溢与深度飞点） |
-| `--fg-shadow-px` | `16` | 脚底接触阴影的向下擦除与柔和乘法迁移高度（`0` 关闭） |
-| `--fg-matte-radius` | `4` | 前景边缘 RGB 引导滤波（Guided Filter）发丝软 Alpha 抠图半径 |
+| `--fg-bg-dilate` | `2` | 纯静态背景重投影前对前景 Mask 外扩抹除的像素半径（收紧至 2px 避免人物周围出现宽模糊光晕） |
+| `--fg-shadow-px` | `8` | 脚底接触阴影的向下擦除与柔和乘法迁移高度（`0` 关闭） |
+| `--fg-matte-radius` | `2` | 未启用 MatAnyone 时的紧致 RGB 引导滤波发丝软 Alpha 抠图半径 |
+| `--fg-min-area` | `0.005` | 前景主体的最小画面面积占比阈值（自动过滤远景背景小路人） |
+| `--fg-max-depth-ratio` | `0.80` | 前景深度相对周边静态背景的最大比值（自动过滤无视差断层的远景小人与玻璃反光） |
+| `--matanyone-root` | 自动探测同级 `MatAnyone` | 可选 `pq-yang/MatAnyone` 目录；存在时自动启用发丝级视频精细抠图（受 SAM2 14px 包络保护不漂移） |
 | `--fg-occl-margin` | `0.25` | 静态近景（如路灯杆）反遮挡动态前景的相对深度门控阈值（`0` 关闭） |
 | `--colmap-mask-dilate` | `8` | 传给 GLOMAP/COLMAP 特征提取排除动态区的 Mask 外扩像素半径 |
 | `--start-frame` | `0` | 从第几帧开始生成视频 |

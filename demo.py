@@ -13,6 +13,7 @@ from models.crosstransformer3d import CrossTransformer3DModel
 from models.autoencoder_magvit import AutoencoderKLCogVideoX
 from models.pipeline_trajectorycrafter import TrajCrafter_Pipeline
 from models.propainter_runner import ProPainterRunConfig, run_propainter_inpainting
+from models.matanyone_runner import MatAnyoneError, MatAnyoneRunConfig, run_matanyone_alpha_matting
 from models.stabilize_utils import (
     align_disparity_to_colmap,
     blend_warped_with_inpaint,
@@ -24,6 +25,7 @@ from models.stabilize_utils import (
     cosine_blend_weights,
     downsample_masked_video_and_mask,
     estimate_smoothed_foreground_depths,
+    filter_foreground_instances,
     load_aligned_frames,
     load_foreground_masks,
     load_stabilized_pose_data,
@@ -766,10 +768,19 @@ class TrajCrafter:
         resolved_fg_inst_dir = (
             Path(fg_inst_dir_opt).resolve() if fg_inst_dir_opt else pose_data.fg_instance_dir
         )
-        fg_bg_dilate_px = max(0, int(getattr(opts, "fg_bg_dilate_px", 10)))
-        fg_shadow_px = max(0, int(getattr(opts, "fg_shadow_px", 16)))
-        fg_matte_radius = max(1, int(getattr(opts, "fg_matte_radius", 4)))
+        fg_bg_dilate_px = max(0, int(getattr(opts, "fg_bg_dilate_px", 2)))
+        fg_shadow_px = max(0, int(getattr(opts, "fg_shadow_px", 8)))
+        fg_matte_radius = max(1, int(getattr(opts, "fg_matte_radius", 2)))
         fg_occl_depth_margin = max(0.0, float(getattr(opts, "fg_occl_depth_margin", 0.25)))
+        fg_min_area_ratio = max(0.0, float(getattr(opts, "fg_min_area_ratio", 0.005)))
+        fg_max_local_depth_ratio = max(0.0, float(getattr(opts, "fg_max_local_depth_ratio", 0.80)))
+        matanyone_root_opt = getattr(opts, "matanyone_root", None)
+        no_matanyone = bool(getattr(opts, "no_matanyone", False))
+        resolved_matanyone_root = (
+            Path(matanyone_root_opt).expanduser().resolve()
+            if (matanyone_root_opt and not no_matanyone and Path(matanyone_root_opt).expanduser().is_dir())
+            else None
+        )
 
         use_fg_decouple = (
             (not no_fg_decouple)
@@ -950,11 +961,34 @@ class TrajCrafter:
             )
             del raw_disp
 
-        # 4b. Estimate temporally-smoothed per-instance foreground anchor depths (6dof layered mode)
+        # 4b. Filter foreground instances (drop distant background passersby & glass reflections)
+        #     and estimate temporally-smoothed per-instance anchor depths (6dof layered mode).
         fg_inst_depths: dict[int, np.ndarray] | None = None
         fg_depth_stats: dict = {}
+        fg_filter_stats: dict = {}
         if use_fg_decouple and fg_mask_n1hw is not None:
-            if depths_cpu is not None:
+            fg_mask_n1hw, fg_inst_nhw, fg_filter_stats = filter_foreground_instances(
+                fg_mask_n1hw,
+                instance_ids_nhw=fg_inst_nhw,
+                depths_n1hw=depths_cpu,
+                min_area_ratio=fg_min_area_ratio,
+                min_visible_frames=8,
+                max_local_depth_ratio=fg_max_local_depth_ratio,
+            )
+            print(
+                f"==> [Stabilize] Foreground instance filter: kept {len(fg_filter_stats.get('kept_ids', []))}/"
+                f"{fg_filter_stats.get('input_instances', 0)} instance(s) "
+                f"(kept={fg_filter_stats.get('kept_ids', [])}, dropped={list(fg_filter_stats.get('dropped', {}).keys())})"
+            )
+            if not bool(fg_mask_n1hw.any()):
+                print(
+                    "==> [Stabilize] No close foreground subjects remained after filtering; "
+                    "continuing with standard static stabilization."
+                )
+                use_fg_decouple = False
+                fg_mask_n1hw = None
+                fg_inst_nhw = None
+            elif depths_cpu is not None:
                 fg_inst_depths, fg_depth_stats = estimate_smoothed_foreground_depths(
                     depths_cpu,
                     fg_mask_n1hw,
@@ -1077,9 +1111,16 @@ class TrajCrafter:
                     )
                     d_i = depths_cpu[i : i + 1].to(opts.device)
 
+                # When close dynamic foreground is decoupled, relax background flying-pixel
+                # filtering so distant tree canopies / sky horizons aren't carved into cracks.
+                eff_flying_thresh = (
+                    max(flying_thresh, 0.16)
+                    if (use_fg_decouple and flying_thresh > 0.0)
+                    else flying_thresh
+                )
                 keep_src: torch.Tensor | None = None
-                if flying_thresh > 0.0:
-                    fly = compute_flying_pixel_mask(d_i, rel_grad_thresh=flying_thresh)
+                if eff_flying_thresh > 0.0:
+                    fly = compute_flying_pixel_mask(d_i, rel_grad_thresh=eff_flying_thresh)
                     flying_removed_px += int(fly.sum().item())
                     keep_src = ~fly
                 if use_fg_decouple and fg_mask_n1hw is not None:
@@ -1235,12 +1276,18 @@ class TrajCrafter:
             gc.collect()
             torch.cuda.empty_cache()
 
+            pp_mask_dilate = int(opts.propainter_mask_dilate)
+            if use_fg_decouple:
+                # Foreground cutout is already pre-dilated by fg_bg_dilate_px; keep ProPainter
+                # dilation tight (<=1px) so sharp static background tiles around the subject stay intact.
+                pp_mask_dilate = min(pp_mask_dilate, 1)
+
             pp_work_dir = Path(opts.save_dir) / "_propainter_tmp"
             pp_cfg = ProPainterRunConfig(
                 propainter_root=Path(opts.propainter_root),
                 scale=float(opts.propainter_scale),
                 max_inpaint_res=max(proc_w, proc_h),
-                mask_dilate=int(opts.propainter_mask_dilate),
+                mask_dilate=pp_mask_dilate,
                 fg_depth_gap=fg_depth_gap,
                 subvideo_length=int(opts.propainter_subvideo_length),
                 neighbor_length=int(opts.propainter_neighbor_length),
@@ -1276,6 +1323,10 @@ class TrajCrafter:
             if do_blend:
                 dilate_px = int(getattr(opts, "blend_dilate_px", 1))
                 feather_px = int(getattr(opts, "blend_feather_px", 3))
+                if use_fg_decouple:
+                    # Never overwrite extra crisp background tiles outside the foreground hole
+                    dilate_px = 0
+                    feather_px = min(feather_px, 2)
                 print(
                     f"==> [Stabilize] Compositing HD foreground-protected output "
                     f"({warp_w}x{warp_h}, dilate={dilate_px}px, feather={feather_px}px, "
@@ -1307,9 +1358,42 @@ class TrajCrafter:
             if use_fg_decouple and fg_mask_n1hw is not None:
                 bg_clean_path = os.path.join(opts.save_dir, "bg_clean.mp4")
                 save_video(blended_hi.permute(1, 2, 3, 0), bg_clean_path, fps=out_fps)
+
+                inst_alphas: dict[int, torch.Tensor] | None = None
+                matanyone_meta: dict = {"enabled": False}
+                if resolved_matanyone_root is not None:
+                    mat_work = Path(opts.save_dir) / "_matanyone_tmp"
+                    mat_cfg = MatAnyoneRunConfig(
+                        matanyone_root=resolved_matanyone_root,
+                        python_exe=getattr(opts, "matanyone_python", None),
+                        checkpoint_path=(
+                            Path(opts.matanyone_ckpt)
+                            if getattr(opts, "matanyone_ckpt", None)
+                            else None
+                        ),
+                        max_size=int(getattr(opts, "matanyone_max_size", 1080)),
+                        keep_tmp=keep_intermediate,
+                    )
+                    try:
+                        inst_alphas, matanyone_meta = run_matanyone_alpha_matting(
+                            frames_hi.permute(1, 0, 2, 3),
+                            fg_mask_n1hw,
+                            work_dir=mat_work,
+                            cfg=mat_cfg,
+                            instance_ids_nhw=fg_inst_nhw,
+                        )
+                    except MatAnyoneError as exc:
+                        print(
+                            f"==> [WARN] MatAnyone failed ({exc}); "
+                            "falling back cleanly to tightened 2px Guided-Filter matting."
+                        )
+                        matanyone_meta = {"enabled": False, "fallback_error": str(exc)}
+                        inst_alphas = None
+
                 print(
                     f"==> [Stabilize] Saved pure static background video -> {bg_clean_path}; "
-                    f"compositing rigidly-stabilized foreground layer..."
+                    f"compositing rigidly-stabilized foreground layer "
+                    f"(matting={'matanyone' if inst_alphas else 'guided_filter_tight'})..."
                 )
                 blended_hi, fg_comp_stats = warp_and_composite_foreground_layer(
                     bg_clean_hi=blended_hi,
@@ -1320,6 +1404,7 @@ class TrajCrafter:
                     K_n33=K_warp_cpu,
                     inst_depths=fg_inst_depths,
                     instance_ids_nhw=fg_inst_nhw,
+                    inst_alphas=inst_alphas,
                     bg_valid_raw_n1hw=mask_hi.permute(1, 0, 2, 3),
                     bg_wdepth_n1hw=(
                         wdepth_hi.permute(1, 0, 2, 3) if wdepth_hi is not None else None
@@ -1336,6 +1421,8 @@ class TrajCrafter:
                         str(resolved_fg_inst_dir) if resolved_fg_inst_dir is not None else None
                     ),
                     "bg_dilate_px": fg_bg_dilate_px,
+                    "instance_filter": fg_filter_stats,
+                    "matanyone": matanyone_meta,
                     "depth_anchoring": fg_depth_stats,
                     "compositing": fg_comp_stats,
                 }
@@ -1346,8 +1433,11 @@ class TrajCrafter:
                     f"==> [Stabilize] Foreground layer composited: "
                     f"frames={fg_comp_stats['frames_with_foreground']}/{n_frames}, "
                     f"avg_fg={fg_comp_stats['mean_composited_fg_ratio']*100:.2f}%, "
+                    f"matting={fg_comp_stats['matting_method']}, "
                     f"occl_gated_px={fg_comp_stats['static_occluder_gated_pixels']}"
                 )
+                if inst_alphas is not None:
+                    del inst_alphas
 
             blended_path = os.path.join(opts.save_dir, "gen_blended.mp4")
             save_video(blended_hi.permute(1, 2, 3, 0), blended_path, fps=out_fps)

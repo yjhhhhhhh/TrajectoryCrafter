@@ -441,26 +441,68 @@ def get_parser():
     parser.add_argument(
         '--fg_bg_dilate_px',
         type=int,
-        default=10,
-        help='Dilation radius (px) around foreground mask removed from static background before warping/inpainting (default: 10)',
+        default=2,
+        help='Dilation radius (px) around foreground mask removed from static background before warping/inpainting (default: 2)',
     )
     parser.add_argument(
         '--fg_shadow_px',
         type=int,
-        default=16,
-        help='Downward foot contact-shadow removal & soft transfer band height in px (0=disable, default: 16)',
+        default=8,
+        help='Downward foot contact-shadow removal & soft transfer band height in px (0=disable, default: 8)',
     )
     parser.add_argument(
         '--fg_matte_radius',
         type=int,
-        default=4,
-        help='RGB Guided-Filter trimap matting radius (px) for foreground hair/edge alpha refinement (default: 4)',
+        default=2,
+        help='RGB Guided-Filter trimap matting radius (px) for foreground edge alpha refinement when MatAnyone is off (default: 2)',
     )
     parser.add_argument(
         '--fg_occl_depth_margin',
         type=float,
         default=0.25,
         help='Relative depth margin for closer static objects occluding dynamic foreground (0=disable, default: 0.25)',
+    )
+    parser.add_argument(
+        '--fg_min_area_ratio',
+        type=float,
+        default=0.005,
+        help='Minimum mean screen-area ratio for a SAM2 instance to be decoupled as foreground (drops tiny distant passersby, default: 0.005)',
+    )
+    parser.add_argument(
+        '--fg_max_local_depth_ratio',
+        type=float,
+        default=0.80,
+        help='Maximum depth ratio (instance / surrounding static background) to decouple as foreground (drops distant people & glass reflections, 0=off, default: 0.80)',
+    )
+    parser.add_argument(
+        '--matanyone_root',
+        type=str,
+        default=None,
+        help='Optional path to pq-yang/MatAnyone repository for hair-strand video alpha matting',
+    )
+    parser.add_argument(
+        '--matanyone_python',
+        type=str,
+        default=None,
+        help='Optional Python executable for MatAnyone subprocess (defaults to current interpreter)',
+    )
+    parser.add_argument(
+        '--matanyone_ckpt',
+        type=str,
+        default=None,
+        help='Optional explicit MatAnyone checkpoint path (matanyone.pth / matanyone2.pth)',
+    )
+    parser.add_argument(
+        '--matanyone_max_size',
+        type=int,
+        default=1080,
+        help='Max short-side resolution passed to MatAnyone --max_size (default: 1080)',
+    )
+    parser.add_argument(
+        '--no_matanyone',
+        action='store_true',
+        default=False,
+        help='Disable MatAnyone even if --matanyone_root is provided (use tightened 2px Guided Filter)',
     )
 
     return parser

@@ -1820,9 +1820,9 @@ def refine_foreground_alpha_guided(
     rgb_bchw: torch.Tensor,
     fg_mask_b1hw: torch.Tensor,
     *,
-    erode_px: int = 2,
-    dilate_px: int = 3,
-    guided_radius: int = 4,
+    erode_px: int = 1,
+    dilate_px: int = 1,
+    guided_radius: int = 2,
     guided_eps: float = 1e-4,
     num_iters: int = 2,
 ) -> torch.Tensor:
@@ -1902,8 +1902,8 @@ def decontaminate_foreground_colors(
     rgb_bchw: torch.Tensor,
     alpha_b1hw: torch.Tensor,
     *,
-    fg_thresh: float = 0.92,
-    grow_iters: int = 6,
+    fg_thresh: float = 0.88,
+    grow_iters: int = 4,
 ) -> torch.Tensor:
     """Extrapolate pure foreground colors outward across semi-transparent edges.
 
@@ -1949,6 +1949,171 @@ def decontaminate_foreground_colors(
         rgb_f,
     )
     return torch.where(seed.expand_as(rgb_f), rgb_f, fg_clean).clamp(0.0, 1.0)
+
+
+def filter_foreground_instances(
+    fg_mask_n1hw: torch.Tensor,
+    *,
+    instance_ids_nhw: np.ndarray | None = None,
+    depths_n1hw: torch.Tensor | None = None,
+    min_area_ratio: float = 0.005,
+    min_visible_frames: int = 8,
+    max_local_depth_ratio: float = 0.80,
+) -> tuple[torch.Tensor, np.ndarray | None, dict[str, Any]]:
+    """Filter out tiny distant background pedestrians, glass reflections, and transient glitches.
+
+    Only true foreground subjects that occupy meaningful screen area AND (when depth is
+    available) sit meaningfully closer than their immediate surrounding static background
+    are kept for layered foreground-background decoupling. Distant pedestrians (e.g. 15-55m)
+    and glass reflections (depth ~= wall depth) remain untouched inside the static background
+    so they never trigger unnecessary ProPainter hole blurs around the main subject.
+    """
+    import torch.nn.functional as F
+
+    n, _, h, w = fg_mask_n1hw.shape
+    total_px = float(max(1, h * w))
+    eff_min_frames = min(max(1, int(min_visible_frames)), max(1, n // 4 if n >= 4 else 1))
+
+    if instance_ids_nhw is not None:
+        unique_ids = [int(v) for v in np.unique(instance_ids_nhw) if int(v) > 0]
+    else:
+        unique_ids = [1] if bool(fg_mask_n1hw.any()) else []
+
+    if not unique_ids:
+        return fg_mask_n1hw.clone(), instance_ids_nhw, {"kept_ids": [], "dropped": {}}
+
+    has_depth = depths_n1hw is not None and float(max_local_depth_ratio) > 0.0
+    d_h, d_w = (int(depths_n1hw.shape[-2]), int(depths_n1hw.shape[-1])) if depths_n1hw is not None else (h, w)
+    ring_r = max(8, int(round(min(d_h, d_w) * 0.03)))
+
+    kept_ids: list[int] = []
+    dropped: dict[str, dict[str, Any]] = {}
+    kept_details: dict[str, dict[str, Any]] = {}
+
+    for oid in unique_ids:
+        if instance_ids_nhw is not None:
+            per_frame_px = np.array(
+                [int((instance_ids_nhw[t] == oid).sum()) for t in range(n)], dtype=np.int64
+            )
+        else:
+            per_frame_px = np.array(
+                [int(fg_mask_n1hw[t, 0].sum().item()) for t in range(n)], dtype=np.int64
+            )
+
+        vis_idx = np.flatnonzero(per_frame_px > 0)
+        vis_cnt = int(vis_idx.size)
+        mean_area = float(per_frame_px[vis_idx].mean()) / total_px if vis_cnt > 0 else 0.0
+        max_area = float(per_frame_px.max()) / total_px if vis_cnt > 0 else 0.0
+
+        if vis_cnt < eff_min_frames:
+            dropped[str(oid)] = {
+                "reason": "short_track",
+                "visible_frames": vis_cnt,
+                "mean_area_ratio": mean_area,
+            }
+            continue
+
+        if mean_area < float(min_area_ratio) and max_area < float(min_area_ratio) * 1.5:
+            dropped[str(oid)] = {
+                "reason": "small_area",
+                "visible_frames": vis_cnt,
+                "mean_area_ratio": mean_area,
+                "max_area_ratio": max_area,
+            }
+            continue
+
+        depth_ratio_val: float | None = None
+        if has_depth and depths_n1hw is not None:
+            sample_idx = (
+                vis_idx
+                if vis_cnt <= 48
+                else vis_idx[np.linspace(0, vis_cnt - 1, 48).round().astype(int)]
+            )
+            ratios: list[float] = []
+            for t in sample_idx:
+                if instance_ids_nhw is not None:
+                    m_hw = torch.from_numpy(instance_ids_nhw[t] == oid)
+                else:
+                    m_hw = fg_mask_n1hw[t, 0].bool().cpu()
+                if (h, w) != (d_h, d_w):
+                    m_d = (
+                        F.interpolate(
+                            m_hw.float().view(1, 1, h, w), size=(d_h, d_w), mode="nearest"
+                        )[0, 0]
+                        > 0.5
+                    )
+                else:
+                    m_d = m_hw
+                if not bool(m_d.any()):
+                    continue
+
+                # Surrounding static ring right outside this instance (excluding all FG instances)
+                m_dil = _morph_dilate_b1hw(m_d.view(1, 1, d_h, d_w), ring_r)[0, 0]
+                m_inner = _morph_dilate_b1hw(m_d.view(1, 1, d_h, d_w), 2)[0, 0]
+                if instance_ids_nhw is not None:
+                    any_fg_d = (
+                        F.interpolate(
+                            fg_mask_n1hw[t : t + 1].float().cpu(), size=(d_h, d_w), mode="nearest"
+                        )[0, 0]
+                        > 0.5
+                    )
+                else:
+                    any_fg_d = m_d
+                surr_ring = m_dil & (~m_inner) & (~any_fg_d)
+
+                dep_t = depths_n1hw[t, 0].detach().cpu().float()
+                inst_vals = dep_t[m_d]
+                inst_vals = inst_vals[torch.isfinite(inst_vals) & (inst_vals > 0.05)]
+                surr_vals = dep_t[surr_ring]
+                surr_vals = surr_vals[torch.isfinite(surr_vals) & (surr_vals > 0.05)]
+                if inst_vals.numel() >= 8 and surr_vals.numel() >= 16:
+                    z_inst = float(torch.median(inst_vals).item())
+                    # Use upper-quartile (75th pct) surrounding depth so foreground-adjacent
+                    # ground/wall behind the subject reflects true parallax contrast.
+                    z_surr = float(torch.quantile(surr_vals, 0.75).item())
+                    if z_surr > 0.1:
+                        ratios.append(z_inst / z_surr)
+
+            if ratios:
+                depth_ratio_val = float(np.median(ratios))
+                if depth_ratio_val > float(max_local_depth_ratio):
+                    dropped[str(oid)] = {
+                        "reason": "background_depth",
+                        "visible_frames": vis_cnt,
+                        "mean_area_ratio": mean_area,
+                        "local_depth_ratio": depth_ratio_val,
+                    }
+                    continue
+
+        kept_ids.append(oid)
+        kept_details[str(oid)] = {
+            "visible_frames": vis_cnt,
+            "mean_area_ratio": mean_area,
+            "local_depth_ratio": depth_ratio_val,
+        }
+
+    if instance_ids_nhw is not None:
+        if not kept_ids:
+            filt_ids = np.zeros_like(instance_ids_nhw)
+            filt_mask = torch.zeros_like(fg_mask_n1hw, dtype=torch.bool)
+        else:
+            keep_lut = np.isin(instance_ids_nhw, np.asarray(kept_ids, dtype=instance_ids_nhw.dtype))
+            filt_ids = np.where(keep_lut, instance_ids_nhw, np.uint16(0)).astype(np.uint16)
+            filt_mask = torch.from_numpy(keep_lut).unsqueeze(1).to(torch.bool)
+    else:
+        filt_ids = None
+        filt_mask = fg_mask_n1hw.clone() if kept_ids else torch.zeros_like(fg_mask_n1hw, dtype=torch.bool)
+
+    stats = {
+        "input_instances": len(unique_ids),
+        "kept_ids": kept_ids,
+        "kept": kept_details,
+        "dropped": dropped,
+        "min_area_ratio": float(min_area_ratio),
+        "min_visible_frames": int(eff_min_frames),
+        "max_local_depth_ratio": float(max_local_depth_ratio),
+    }
+    return filt_mask, filt_ids, stats
 
 
 def estimate_smoothed_foreground_depths(
@@ -2175,11 +2340,12 @@ def warp_and_composite_foreground_layer(
     *,
     inst_depths: dict[int, np.ndarray] | None = None,
     instance_ids_nhw: np.ndarray | None = None,
+    inst_alphas: dict[int, torch.Tensor] | None = None,
     bg_valid_raw_n1hw: torch.Tensor | None = None,
     bg_wdepth_n1hw: torch.Tensor | None = None,
     crop_box_xyxy: tuple[int, int, int, int] | list[int] | None = None,
-    shadow_extend_px: int = 16,
-    matte_radius: int = 4,
+    shadow_extend_px: int = 8,
+    matte_radius: int = 2,
     occl_depth_margin: float = 0.25,
     device: str | torch.device = "cpu",
 ) -> tuple[torch.Tensor, dict[str, Any]]:
@@ -2272,19 +2438,23 @@ def warp_and_composite_foreground_layer(
         comp = bg_i
         frame_had_shadow = False
 
-        for _, m_k, d_k in inst_entries:
-            # 1. Edge-aware RGB guided-filter soft alpha matting
-            alpha_src = refine_foreground_alpha_guided(
-                src_i,
-                m_k,
-                erode_px=2,
-                dilate_px=3,
-                guided_radius=int(matte_radius),
-                guided_eps=1e-4,
-            )
+        for oid, m_k, d_k in inst_entries:
+            # 1. Hair-strand soft alpha: prefer MatAnyone precomputed alpha when available,
+            #    otherwise tightened 2px RGB Guided-Filter trimap matting.
+            if inst_alphas is not None and oid in inst_alphas:
+                alpha_src = inst_alphas[oid][i : i + 1].to(device=dev, dtype=torch.float32).clamp(0.0, 1.0)
+            else:
+                alpha_src = refine_foreground_alpha_guided(
+                    src_i,
+                    m_k,
+                    erode_px=1,
+                    dilate_px=1,
+                    guided_radius=int(matte_radius),
+                    guided_eps=1e-4,
+                )
             # 2. Foreground color decontamination & boundary extrapolation for ringing-free bicubic warp
             fg_clean = decontaminate_foreground_colors(
-                src_i, alpha_src, fg_thresh=0.92, grow_iters=6
+                src_i, alpha_src, fg_thresh=0.88, grow_iters=4
             )
 
             # 3. Exact 6DoF planar billboard homography (with optional crop_ratio folded in)
@@ -2354,6 +2524,7 @@ def warp_and_composite_foreground_layer(
         "frames_with_contact_shadow": shadow_frames,
         "mean_composited_fg_ratio": float(total_fg_px) / float(max(1, n_frames * h * w)),
         "static_occluder_gated_pixels": int(total_occl_px),
+        "matting_method": "matanyone" if inst_alphas else "guided_filter_tight",
         "matte_radius": int(matte_radius),
         "shadow_extend_px": int(shadow_extend_px),
         "occl_depth_margin": float(occl_depth_margin),

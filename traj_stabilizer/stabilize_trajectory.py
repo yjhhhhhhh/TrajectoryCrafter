@@ -167,8 +167,8 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument(
         "--gsam2_max_side",
         type=int,
-        default=1024,
-        help="Max image long edge passed to SAM2 tracker (0 = full resolution; default: 1024).",
+        default=0,
+        help="Max image long edge passed to SAM2 tracker (0 = full original resolution for sharpest masks; default: 0).",
     )
     p.add_argument(
         "--colmap_mask_dilate_px",

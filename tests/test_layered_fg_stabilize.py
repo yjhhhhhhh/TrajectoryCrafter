@@ -32,12 +32,14 @@ from models.grounded_sam2_worker import (
     discover_sam2_checkpoint_and_config,
     normalize_gdino_prompt,
 )
+from models.matanyone_runner import MatAnyoneRunConfig, run_matanyone_alpha_matting
 from models.stabilize_utils import (
     build_bg_exclusion_and_shadow_masks,
     center_crop_and_resize_video,
     compute_planar_billboard_homography,
     decontaminate_foreground_colors,
     estimate_smoothed_foreground_depths,
+    filter_foreground_instances,
     load_foreground_masks,
     refine_foreground_alpha_guided,
     warp_and_composite_foreground_layer,
@@ -448,7 +450,128 @@ class TestLayeredFGStabilize(unittest.TestCase):
         np.testing.assert_allclose(comp_u8[:, 0, 10, 10].numpy(), [200, 200, 200], atol=1.0)
 
     # ------------------------------------------------------------------
-    # 7. CLI defaults (glomap + person), py_compile & shell script checks
+    # 7. Foreground subject filtering (keeps close woman, drops distant passersby & reflections)
+    # ------------------------------------------------------------------
+    def test_filter_foreground_instances_drops_passersby_and_reflections(self) -> None:
+        n, h, w = 20, 100, 160
+        inst = np.zeros((n, h, w), dtype=np.uint16)
+        depths = torch.full((n, 1, h, w), 18.0, dtype=torch.float32)
+
+        # ID 1: Main close foreground subject (all 20 frames, ~11% area, z=2.2m vs surrounding 18m)
+        inst[:, 20:85, 60:88] = 1
+        depths[:, :, 20:85, 60:88] = 2.2
+
+        # ID 2: Tiny distant passerby (all 20 frames, ~0.2% area, z=35m) -> dropped by small_area
+        inst[:, 30:38, 120:124] = 2
+        depths[:, :, 30:38, 120:124] = 35.0
+
+        # ID 3: Large glass-door reflection (all 20 frames, ~4% area, depth == wall 18m) -> dropped by background_depth
+        inst[:, 25:65, 10:26] = 3
+        depths[:, :, 25:65, 10:26] = 17.8
+
+        # ID 4: Transient 2-frame glitch (large & close, only 2 frames) -> dropped by short_track
+        inst[:2, 40:70, 130:150] = 4
+        depths[:2, :, 40:70, 130:150] = 3.0
+
+        fg_mask = torch.from_numpy(inst > 0).unsqueeze(1).to(torch.bool)
+        filt_mask, filt_inst, stats = filter_foreground_instances(
+            fg_mask,
+            instance_ids_nhw=inst,
+            depths_n1hw=depths,
+            min_area_ratio=0.005,
+            min_visible_frames=8,
+            max_local_depth_ratio=0.80,
+        )
+        self.assertEqual(stats["kept_ids"], [1])
+        self.assertEqual(stats["dropped"]["2"]["reason"], "small_area")
+        self.assertEqual(stats["dropped"]["3"]["reason"], "background_depth")
+        self.assertEqual(stats["dropped"]["4"]["reason"], "short_track")
+        assert filt_inst is not None
+        self.assertTrue(bool((filt_inst[:, 20:85, 60:88] == 1).all()))
+        self.assertEqual(int((filt_inst == 2).sum()), 0)
+        self.assertEqual(int((filt_inst == 3).sum()), 0)
+        self.assertEqual(int((filt_inst == 4).sum()), 0)
+        self.assertEqual(int(filt_mask.sum().item()), int((filt_inst > 0).sum()))
+
+    # ------------------------------------------------------------------
+    # 8. MatAnyone isolated runner with mid-video entry & SAM2 spatial envelope clamping
+    # ------------------------------------------------------------------
+    def test_matanyone_runner_and_composite_integration(self) -> None:
+        mock_ma_root = self.tmp_dir / "MatAnyone"
+        mock_ma_root.mkdir(parents=True)
+        mock_script = mock_ma_root / "inference_matanyone.py"
+        mock_script.write_text(
+            r'''#!/usr/bin/env python3
+import argparse
+from pathlib import Path
+import numpy as np
+from PIL import Image
+
+p = argparse.ArgumentParser()
+p.add_argument("-i", "--input_path", required=True)
+p.add_argument("-m", "--mask_path", required=True)
+p.add_argument("-o", "--output_path", required=True)
+p.add_argument("--save_image", action="store_true")
+p.add_argument("--max_size", type=int, default=-1)
+p.add_argument("--r_erode", type=int, default=5)
+p.add_argument("--r_dilate", type=int, default=5)
+p.add_argument("--warmup", type=int, default=10)
+args = p.parse_args()
+
+frames = sorted(Path(args.input_path).glob("*.png"))
+m0 = np.asarray(Image.open(args.mask_path).convert("L"))
+h, w = m0.shape
+pha_dir = Path(args.output_path) / "frames_pha"
+pha_dir.mkdir(parents=True, exist_ok=True)
+for idx, _ in enumerate(frames):
+    # Soft alpha around m0 + an intentional distant false drift blob at (y=2..6, x=2..6)
+    alpha = m0.copy()
+    alpha[2:6, 2:6] = 255
+    Image.fromarray(alpha, mode="L").save(pha_dir / f"{idx:05d}.png")
+''',
+            encoding="utf-8",
+        )
+
+        n, h, w = 5, 48, 64
+        src_u8 = torch.full((n, 3, h, w), 140, dtype=torch.uint8)
+        # Subject enters at frame 2 (mid-video!) at y=16..36, x=24..44
+        inst = np.zeros((n, h, w), dtype=np.uint16)
+        inst[2:, 16:36, 24:44] = 1
+        fg_mask = torch.from_numpy(inst > 0).unsqueeze(1).to(torch.bool)
+
+        cfg = MatAnyoneRunConfig(
+            matanyone_root=mock_ma_root,
+            max_size=1080,
+            sam2_envelope_px=6,
+            keep_tmp=False,
+        )
+        alphas, meta = run_matanyone_alpha_matting(
+            src_u8, fg_mask, work_dir=self.tmp_dir / "_ma_tmp", cfg=cfg, instance_ids_nhw=inst
+        )
+        self.assertTrue(meta["enabled"])
+        self.assertIn(1, alphas)
+        a1 = alphas[1].float()
+        self.assertEqual(tuple(a1.shape), (n, 1, h, w))
+        # Frames 0..1 (before subject entry) MUST stay 0
+        self.assertEqual(float(a1[:2].max().item()), 0.0)
+        # Frames 2..4 inside subject MUST be 1.0
+        self.assertGreater(float(a1[2:, 0, 26, 34].min().item()), 0.99)
+        # Intentional drift blob at (2..6, 2..6) outside SAM2 6px envelope MUST be clamped to 0.0!
+        self.assertEqual(float(a1[:, 0, 2:6, 2:6].max().item()), 0.0)
+
+        # Verify compositing directly consumes MatAnyone alphas
+        bg = torch.full((3, n, h, w), 50, dtype=torch.uint8)
+        eye = torch.eye(4, dtype=torch.float32).unsqueeze(0).repeat(n, 1, 1)
+        K = torch.tensor([[[60.0, 0.0, 32.0], [0.0, 60.0, 24.0], [0.0, 0.0, 1.0]]]).repeat(n, 1, 1)
+        comp, cstats = warp_and_composite_foreground_layer(
+            bg, src_u8, fg_mask, eye, eye, K, instance_ids_nhw=inst, inst_alphas=alphas, shadow_extend_px=0
+        )
+        self.assertEqual(cstats["matting_method"], "matanyone")
+        self.assertGreater(int(comp[0, 3, 26, 34]), 130)
+        self.assertLess(int(comp[0, 3, 4, 4]), 60)
+
+    # ------------------------------------------------------------------
+    # 9. CLI defaults, py_compile & shell script checks
     # ------------------------------------------------------------------
     def test_defaults_cli_syntax_and_shell_lf(self) -> None:
         sh_path = REPO_ROOT / "traj_stabilizer" / "run_stabilize_server.sh"
@@ -458,6 +581,8 @@ class TestLayeredFGStabilize(unittest.TestCase):
         self.assertIn('SFM_BACKEND="colmap-global"', sh_text)
         self.assertIn('FG_PROMPT="person"', sh_text)
         self.assertIn('FG_DECOUPLE="true"', sh_text)
+        self.assertIn('FG_BG_DILATE="2"', sh_text)
+        self.assertIn('GSAM2_MAX_SIDE="0"', sh_text)
 
         bash_exe = shutil.which("bash")
         if bash_exe:
@@ -472,6 +597,7 @@ class TestLayeredFGStabilize(unittest.TestCase):
         for rel in (
             "models/grounded_sam2_worker.py",
             "models/grounded_sam2_runner.py",
+            "models/matanyone_runner.py",
             "models/stabilize_utils.py",
             "models/propainter_runner.py",
             "demo.py",
@@ -491,6 +617,7 @@ class TestLayeredFGStabilize(unittest.TestCase):
         st_args = st.build_parser().parse_args(["--out_dir", "tmp"])
         self.assertEqual(st_args.sfm_backend, "colmap-global")
         self.assertEqual(st_args.gsam2_prompt, "person")
+        self.assertEqual(st_args.gsam2_max_side, 0)
         self.assertEqual(st_args.colmap_mask_dilate_px, 8)
 
         # Verify inference.py CLI defaults
@@ -504,10 +631,14 @@ class TestLayeredFGStabilize(unittest.TestCase):
             inf = importlib.import_module("inference")
             defaults = inf.get_parser().parse_args([])
             self.assertFalse(defaults.no_fg_decouple)
-            self.assertEqual(defaults.fg_bg_dilate_px, 10)
-            self.assertEqual(defaults.fg_shadow_px, 16)
-            self.assertEqual(defaults.fg_matte_radius, 4)
+            self.assertEqual(defaults.fg_bg_dilate_px, 2)
+            self.assertEqual(defaults.fg_shadow_px, 8)
+            self.assertEqual(defaults.fg_matte_radius, 2)
+            self.assertAlmostEqual(defaults.fg_min_area_ratio, 0.005)
+            self.assertAlmostEqual(defaults.fg_max_local_depth_ratio, 0.80)
             self.assertAlmostEqual(defaults.fg_occl_depth_margin, 0.25)
+            self.assertEqual(defaults.matanyone_max_size, 1080)
+            self.assertFalse(defaults.no_matanyone)
         finally:
             if orig_demo is None:
                 sys.modules.pop("demo", None)
