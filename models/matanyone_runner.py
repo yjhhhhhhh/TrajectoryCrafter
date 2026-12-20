@@ -150,20 +150,25 @@ def _run_streaming_subprocess(cmd: list[str], cwd: Path) -> str:
     return "".join(all_lines)
 
 
-def _locate_alpha_frames(output_dir: Path, expected_count: int) -> list[Path]:
-    """Find per-frame alpha PNGs produced by MatAnyone `--save_image`."""
+def _locate_alpha_frames(output_dir: Path, expected_count: int) -> list[Path] | None:
+    """Find per-frame alpha images produced by MatAnyone `--save_image`."""
     candidates: list[tuple[int, list[Path]]] = []
     by_parent: dict[Path, list[Path]] = {}
-    for p in output_dir.rglob("*.png"):
-        by_parent.setdefault(p.parent, []).append(p)
+    for ext in ("*.png", "*.jpg", "*.jpeg"):
+        for p in output_dir.rglob(ext):
+            by_parent.setdefault(p.parent, []).append(p)
 
     for parent, files in by_parent.items():
         if len(files) < expected_count:
             continue
         pname = parent.name.lower()
-        # MatAnyone `--save_image` writes alpha frames under a folder containing `pha` or `alpha`
+        # Handle both dedicated `pha/` subfolder and flat folders containing `pha_*.png`
+        pha_files = [f for f in files if ("pha" in f.stem.lower() or "alpha" in f.stem.lower())]
+        if len(pha_files) >= expected_count:
+            candidates.append((3, sorted(pha_files)))
+            continue
         priority = 2 if ("pha" in pname or "alpha" in pname) else 0
-        if "fgr" in pname or "fg" in pname:
+        if "fgr" in pname or pname.endswith("_fg") or pname == "fg":
             priority = -1
         candidates.append((priority, sorted(files)))
 
@@ -172,10 +177,48 @@ def _locate_alpha_frames(output_dir: Path, expected_count: int) -> list[Path]:
         best_prio, best_files = candidates[0]
         if best_prio >= 0:
             return best_files[:expected_count]
+    return None
+
+
+def _load_alpha_sequence(
+    output_dir: Path,
+    expected_count: int,
+    dst_wh: tuple[int, int],
+) -> list[np.ndarray]:
+    """Load `expected_count` grayscale float32 alpha frames in [0, 1] from PNGs or `*_pha.mp4`."""
+    w, h = dst_wh
+    alpha_files = _locate_alpha_frames(output_dir, expected_count=expected_count)
+    if alpha_files is not None:
+        out: list[np.ndarray] = []
+        for fpath in alpha_files:
+            with Image.open(fpath) as im:
+                im_l = im.convert("L")
+                if im_l.size != (w, h):
+                    im_l = im_l.resize((w, h), Image.Resampling.BILINEAR)
+                out.append(np.asarray(im_l, dtype=np.float32) / 255.0)
+        return out
+
+    # Fallback: decode `*_pha.mp4` if MatAnyone only wrote video output
+    pha_videos = sorted(
+        p for p in output_dir.rglob("*.mp4") if ("pha" in p.stem.lower() or "alpha" in p.stem.lower())
+    )
+    if pha_videos:
+        import torchvision
+
+        vframes, _, _ = torchvision.io.read_video(str(pha_videos[0]), pts_unit="sec")
+        if vframes.shape[0] >= expected_count:
+            out = []
+            for idx in range(expected_count):
+                arr = vframes[idx].numpy()
+                gray = arr[..., 0] if arr.ndim == 3 else arr
+                im_l = Image.fromarray(gray.astype(np.uint8), mode="L")
+                if im_l.size != (w, h):
+                    im_l = im_l.resize((w, h), Image.Resampling.BILINEAR)
+                out.append(np.asarray(im_l, dtype=np.float32) / 255.0)
+            return out
 
     raise MatAnyoneError(
-        f"Could not locate {expected_count} MatAnyone alpha PNG frames under {output_dir}. "
-        f"Found directories: {[str(d) for d in by_parent]}"
+        f"Could not locate {expected_count} MatAnyone alpha frames or *_pha.mp4 under {output_dir}."
     )
 
 
@@ -287,8 +330,15 @@ def run_matanyone_alpha_matting(
         ]
         if "--save_image" in supported_flags or not supported_flags:
             cmd.append("--save_image")
-        if "--max_size" in supported_flags and int(cfg.max_size) > 0:
-            cmd += ["--max_size", str(int(cfg.max_size))]
+        # Upstream MatAnyone/inference_matanyone.py raises UnboundLocalError('new_h')
+        # when `--max_size > 0` and `min(h, w) <= max_size`. Pass `-1` unless downscaling is needed.
+        eff_max_size = (
+            int(cfg.max_size)
+            if (int(cfg.max_size) > 0 and min(h, w) > int(cfg.max_size))
+            else -1
+        )
+        if "--max_size" in supported_flags:
+            cmd += ["--max_size", str(eff_max_size)]
         if "--r_erode" in supported_flags:
             cmd += ["--r_erode", str(max(0, int(cfg.r_erode)))]
         if "--r_dilate" in supported_flags:
@@ -303,22 +353,17 @@ def run_matanyone_alpha_matting(
 
         print(
             f"==> [MatAnyone] Refining instance {oid}: frames [{t_start}..{t_end - 1}] "
-            f"({span_len} frames, max_size={cfg.max_size})...",
+            f"({span_len} frames, max_size={eff_max_size})...",
             flush=True,
         )
         _run_streaming_subprocess(cmd, cwd=root)
 
-        alpha_files = _locate_alpha_frames(inst_out, expected_count=span_len)
+        alpha_seq = _load_alpha_sequence(inst_out, expected_count=span_len, dst_wh=(w, h))
         alpha_full = torch.zeros((n_frames, 1, h, w), dtype=torch.float16)
 
         env_r = max(0, int(cfg.sam2_envelope_px))
         for local_i, global_i in enumerate(range(t_start, t_end)):
-            with Image.open(alpha_files[local_i]) as im:
-                im_l = im.convert("L")
-                if im_l.size != (w, h):
-                    im_l = im_l.resize((w, h), Image.Resampling.BILINEAR)
-                a_np = np.asarray(im_l, dtype=np.float32) / 255.0
-            a_t = torch.from_numpy(a_np).view(1, 1, h, w)
+            a_t = torch.from_numpy(alpha_seq[local_i]).view(1, 1, h, w)
             # Constrain softly to SAM2 spatial envelope so MatAnyone refines wispy hair strands
             # while never drifting onto distant background objects over long sequences.
             if env_r > 0:

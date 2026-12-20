@@ -521,6 +521,9 @@ args = p.parse_args()
 frames = sorted(Path(args.input_path).glob("*.png"))
 m0 = np.asarray(Image.open(args.mask_path).convert("L"))
 h, w = m0.shape
+# Mirror upstream MatAnyone/inference_matanyone.py bug: max_size > 0 when min(h, w) <= max_size fails!
+if args.max_size > 0 and min(h, w) <= args.max_size:
+    raise UnboundLocalError("local variable 'new_h' referenced before assignment")
 pha_dir = Path(args.output_path) / "frames_pha"
 pha_dir.mkdir(parents=True, exist_ok=True)
 for idx, _ in enumerate(frames):
