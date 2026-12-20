@@ -2,25 +2,27 @@
 set -euo pipefail
 
 # ==============================================================================
-# One-click server script: Video -> StabiGS Trajectory Stabilization -> 3D Warp -> ProPainter / Diffusion
+# One-click server script:
+#   Video -> Grounded-SAM-2 FG/BG Split -> Masked GLOMAP -> StabiGS Trajectory
+#         -> Static-BG 6DoF Warp + Single-Pass ProPainter -> Rigid FG Composite
 #
 # Examples:
-#   # 1. Default (ProPainter pure hole-inpainting, fast & sharp HD):
+#   # 1. Default (Grounded-SAM-2 "person" + GLOMAP + Layered ProPainter HD):
 #   bash traj_stabilizer/run_stabilize_server.sh /Data/yanjiahui/datasets/TrajectoryCrafter/videos/test.mp4
 #
-#   # 2. Severe walking/running shake (mild 6% center crop before ProPainter):
-#   bash traj_stabilizer/run_stabilize_server.sh /path/to/test.mp4 --crop-ratio 0.06
+#   # 2. Custom dynamic prompt (e.g. people & vehicles) + mild 6% crop:
+#   bash traj_stabilizer/run_stabilize_server.sh /path/to/test.mp4 --fg-prompt "person. car." --crop-ratio 0.06
 #
-#   # 3. Switch back to legacy 5B TrajectoryCrafter diffusion backend:
+#   # 3. Disable FG/BG decoupling (pure single-layer 6DoF stabilization):
+#   bash traj_stabilizer/run_stabilize_server.sh /path/to/test.mp4 --no-fg-decouple
+#
+#   # 4. Switch back to legacy 5B TrajectoryCrafter diffusion backend:
 #   bash traj_stabilizer/run_stabilize_server.sh /path/to/test.mp4 --inpaint-backend diffusion
 #
-#   # 4. Only generate stabilized camera trajectory (no warping / inpainting):
+#   # 5. Only generate stabilized camera trajectory (+ aligned FG masks):
 #   bash traj_stabilizer/run_stabilize_server.sh /path/to/test.mp4 --traj-only
 #
-#   # 5. Preview depth + point-cloud stabilized render.mp4 quickly:
-#   bash traj_stabilizer/run_stabilize_server.sh /path/to/test.mp4 --render-only
-#
-#   # 6. Reuse an existing COLMAP sparse/0 (skip frame extraction & COLMAP):
+#   # 6. Reuse an existing COLMAP sparse/0 (skip frame extraction & GLOMAP):
 #   bash traj_stabilizer/run_stabilize_server.sh --sparse /path/to/sparse/0 --image-dir /path/to/images
 # ==============================================================================
 
@@ -32,20 +34,38 @@ DATA_ROOT="/Data/yanjiahui/datasets/TrajectoryCrafter"
 RESULT_ROOT="/Data/yanjiahui/results/TrajectoryCrafter"
 CKPT_DIR="${DATA_ROOT}/checkpoints"
 PROPAINTER_ROOT="${DATA_ROOT}/ProPainter"
+GSAM2_ROOT=""                 # Empty = auto-resolve sibling Grounded-SAM-2 next to PROPAINTER_ROOT
+GSAM2_PYTHON=""               # Empty = auto-detect active trajcrafter python or isolated sam2 env
+GSAM2_RUNNER=""               # Empty = built-in models/grounded_sam2_worker.py
+GSAM2_CHECKPOINT=""
+GSAM2_CONFIG=""
 CONDA_ENV_SEARCH_ROOT="/Data/yanjiahui/conda_envs"
 
 export HF_HOME="${DATA_ROOT}/hf_cache"
 export TORCH_HOME="${DATA_ROOT}/hf_cache"
 export PYTORCH_CUDA_ALLOC_CONF="${PYTORCH_CUDA_ALLOC_CONF:-expandable_segments:True}"
 
-# Optional: manually pin a COLMAP bin directory (leave empty for auto-discovery)
+# Optional: manually pin COLMAP / GLOMAP bin directories (leave empty for auto-discovery)
 COLMAP_BIN_DIR=""
+GLOMAP_BIN_DIR=""
 
 # ---------- Default runtime parameters ----------
 GPU_ID="${CUDA_VISIBLE_DEVICES:-0}"
 CONFIG_PATH="${SCRIPT_DIR}/configs/pspline_global.yaml"
 STAB_TYPE="6dof"              # "6dof" or "rotation_only"
-SFM_BACKEND="auto"            # "auto", "colmap", "glomap", or "colmap-global"
+SFM_BACKEND="glomap"          # "glomap" (default), "auto", "colmap", or "colmap-global"
+FG_DECOUPLE="true"            # true = Grounded-SAM-2 FG/BG split + masked SfM + layered stabilization
+FG_PROMPT="person"            # Grounded-SAM-2 text prompt (default: "person")
+GSAM2_STEP="20"
+GSAM2_BOX_THRESH="0.35"
+GSAM2_TEXT_THRESH="0.25"
+GSAM2_MAX_SIDE="1024"
+COLMAP_MASK_DILATE="8"
+FG_BG_DILATE="10"
+FG_SHADOW_PX="16"
+FG_MATTE_RADIUS="4"
+FG_OCCL_MARGIN="0.25"
+EXTERNAL_FG_MASK_DIR=""
 INPAINT_BACKEND="propainter"  # "propainter" (default, fast & sharp) or "diffusion" (legacy 5B)
 CROP_RATIO="0.0"              # 0.0 = no crop; e.g. 0.06 removes ~3% per side to shrink extreme holes
 OUT_MAX_RES="1280"            # HD warp & composite output long edge (1280=720p, 1920=1080p, 0=proc res)
@@ -121,7 +141,22 @@ Options:
   --render-only                   Run trajectory + DepthCrafter + point-cloud warp only (fast preview)
   --stab-type <mode>              6dof (default) or rotation_only
   --config <yaml>                 Trajectory config YAML (default: configs/pspline_global.yaml)
-  --sfm-backend <backend>         auto | colmap | glomap | colmap-global (default: auto)
+  --sfm-backend <backend>         glomap (default) | auto | colmap | colmap-global
+  --fg-prompt <text>              Grounded-SAM-2 dynamic foreground prompt (default: "person")
+  --no-fg-decouple                Disable Grounded-SAM-2 FG/BG decoupling (single-layer stabilization)
+  --gsam2-root <dir>              Grounded-SAM-2 repo root (default: sibling Grounded-SAM-2 beside ProPainter)
+  --gsam2-python <python>         Python binary for Grounded-SAM-2 (default: auto-detect)
+  --gsam2-runner <script>         Optional custom Grounded-SAM-2 runner script
+  --gsam2-checkpoint <pt>         Optional explicit SAM2 checkpoint path
+  --gsam2-config <yaml>           Optional explicit SAM2 Hydra config path
+  --gsam2-step <int>              Keyframe re-detection stride for SAM2 tracking (default: 20)
+  --gsam2-max-side <int>          Max image long edge passed to SAM2 tracker (default: 1024)
+  --colmap-mask-dilate <px>       Foreground exclusion dilation (px) for GLOMAP/COLMAP SIFT (default: 8)
+  --fg-mask-dir <dir>             Reuse precomputed aligned foreground binary masks (skips SAM2)
+  --fg-bg-dilate <px>             Foreground removal dilation (px) on static BG before warp (default: 10)
+  --fg-shadow-px <px>             Downward foot contact-shadow band in px (0=off, default: 16)
+  --fg-matte-radius <px>          RGB Guided-Filter alpha matting radius (default: 4)
+  --fg-occl-margin <float>        Static-in-front-of-dynamic occlusion depth margin (default: 0.25)
   --start-frame <int>             Start frame index (default: 0)
   --num-frames <int>              Number of frames to process (default: all frames)
   --stride <int>                  Frame extraction stride from video (default: 1)
@@ -132,10 +167,11 @@ Options:
   --blend-dilate <px>             Background-only hole dilation px for HD gen_blended.mp4 (default: 1)
   --blend-feather <px>            Outward feather radius px into background for gen_blended.mp4 (default: 3)
   --no-blend                      Skip high-res mask-feathered compositing into gen_blended.mp4
-  --keep-intermediate             Keep temporary extracted frames, sfm_work, ProPainter tmp & chunk caches
+  --keep-intermediate             Keep temporary extracted frames, sfm_work, fg_masks, ProPainter tmp & chunks
   --gpu <id>                      CUDA_VISIBLE_DEVICES id (default: 0)
   --out-name <name>               Custom experiment folder name under ${RESULT_ROOT}
   --colmap-bin <dir>              Directory containing colmap binary
+  --glomap-bin <dir>              Directory containing glomap binary
   -h, --help                      Show this help
 EOF
 }
@@ -171,6 +207,23 @@ while [[ $# -gt 0 ]]; do
         --stab-type)                  STAB_TYPE="$2"; shift 2 ;;
         --config)                     CONFIG_PATH="$2"; shift 2 ;;
         --sfm-backend)                SFM_BACKEND="$2"; shift 2 ;;
+        --fg-prompt)                  FG_PROMPT="$2"; shift 2 ;;
+        --no-fg-decouple)             FG_DECOUPLE="false"; shift ;;
+        --gsam2-root)                 GSAM2_ROOT="$2"; shift 2 ;;
+        --gsam2-python)               GSAM2_PYTHON="$2"; shift 2 ;;
+        --gsam2-runner)               GSAM2_RUNNER="$2"; shift 2 ;;
+        --gsam2-checkpoint)           GSAM2_CHECKPOINT="$2"; shift 2 ;;
+        --gsam2-config)               GSAM2_CONFIG="$2"; shift 2 ;;
+        --gsam2-step)                 GSAM2_STEP="$2"; shift 2 ;;
+        --gsam2-box-thresh)           GSAM2_BOX_THRESH="$2"; shift 2 ;;
+        --gsam2-text-thresh)          GSAM2_TEXT_THRESH="$2"; shift 2 ;;
+        --gsam2-max-side)             GSAM2_MAX_SIDE="$2"; shift 2 ;;
+        --colmap-mask-dilate)         COLMAP_MASK_DILATE="$2"; shift 2 ;;
+        --fg-mask-dir)                EXTERNAL_FG_MASK_DIR="$2"; shift 2 ;;
+        --fg-bg-dilate)               FG_BG_DILATE="$2"; shift 2 ;;
+        --fg-shadow-px)               FG_SHADOW_PX="$2"; shift 2 ;;
+        --fg-matte-radius)            FG_MATTE_RADIUS="$2"; shift 2 ;;
+        --fg-occl-margin)             FG_OCCL_MARGIN="$2"; shift 2 ;;
         --start-frame)                START_FRAME="$2"; shift 2 ;;
         --num-frames)                 NUM_FRAMES="$2"; shift 2 ;;
         --stride)                     EXTRACT_STRIDE="$2"; shift 2 ;;
@@ -185,6 +238,7 @@ while [[ $# -gt 0 ]]; do
         --gpu)                        GPU_ID="$2"; shift 2 ;;
         --out-name)                   OUT_NAME="$2"; shift 2 ;;
         --colmap-bin)                 COLMAP_BIN_DIR="$2"; shift 2 ;;
+        --glomap-bin)                 GLOMAP_BIN_DIR="$2"; shift 2 ;;
         -h|--help)                    usage; exit 0 ;;
         -*)                           echo "Unknown option: $1" >&2; usage; exit 1 ;;
         *)
@@ -208,6 +262,16 @@ if [[ "${INPAINT_BACKEND}" != "propainter" && "${INPAINT_BACKEND}" != "diffusion
     exit 1
 fi
 
+if [[ ! -f "${PROPAINTER_ROOT}/inference_propainter.py" ]]; then
+    for cand in "${HOME}/preprocess/ProPainter" "${DATA_ROOT}/ProPainter"; do
+        if [[ -f "${cand}/inference_propainter.py" ]]; then
+            echo "[INFO] Auto-detected ProPainter at: ${cand}"
+            PROPAINTER_ROOT="${cand}"
+            break
+        fi
+    done
+fi
+
 if [[ "${INPAINT_BACKEND}" == "propainter" && "${TRAJ_ONLY}" != "true" && "${RENDER_ONLY}" != "true" ]]; then
     if [[ ! -f "${PROPAINTER_ROOT}/inference_propainter.py" ]]; then
         echo "[ERROR] ProPainter inference script not found: ${PROPAINTER_ROOT}/inference_propainter.py" >&2
@@ -216,17 +280,74 @@ if [[ "${INPAINT_BACKEND}" == "propainter" && "${TRAJ_ONLY}" != "true" && "${REN
     fi
 fi
 
-# Pin the active Python interpreter (e.g. trajcrafter conda env) before discovering COLMAP.
+# Resolve sibling Grounded-SAM-2 directory next to ProPainter if --gsam2-root was not explicitly set.
+if [[ -z "${GSAM2_ROOT}" ]]; then
+    SIBLING_GSAM2="$(dirname "${PROPAINTER_ROOT}")/Grounded-SAM-2"
+    for cand in "${SIBLING_GSAM2}" "${DATA_ROOT}/Grounded-SAM-2" "${HOME}/preprocess/Grounded-SAM-2"; do
+        if [[ -d "${cand}" ]]; then
+            GSAM2_ROOT="${cand}"
+            break
+        fi
+    done
+    if [[ -z "${GSAM2_ROOT}" ]]; then
+        GSAM2_ROOT="${SIBLING_GSAM2}"
+    fi
+fi
+
+# Pin the active Python interpreter (e.g. trajcrafter conda env) before discovering COLMAP / GLOMAP.
 PYTHON_BIN="$(command -v python || command -v python3 || true)"
 if [[ -z "${PYTHON_BIN}" ]]; then
     echo "[ERROR] No python executable found in PATH." >&2
     exit 1
 fi
 
+# ---------- Auto-verify / discover Python environment for Grounded-SAM-2 ----------
+NEED_GSAM2="false"
+if [[ "${FG_DECOUPLE}" == "true" && -z "${EXTERNAL_TRAJ_PT}" && -z "${EXTERNAL_FG_MASK_DIR}" ]]; then
+    NEED_GSAM2="true"
+fi
+
+if [[ "${NEED_GSAM2}" == "true" ]]; then
+    if [[ ! -d "${GSAM2_ROOT}" ]]; then
+        echo "[ERROR] Grounded-SAM-2 directory not found: ${GSAM2_ROOT}" >&2
+        echo "        Pass --gsam2-root <dir> or disable FG/BG decoupling via --no-fg-decouple." >&2
+        exit 1
+    fi
+    if [[ -z "${GSAM2_PYTHON}" ]]; then
+        if "${PYTHON_BIN}" -c "import hydra, iopath, transformers, torch" >/dev/null 2>&1; then
+            GSAM2_PYTHON="${PYTHON_BIN}"
+        else
+            for env_base in "${CONDA_ENV_SEARCH_ROOT}" "${HOME}/miniconda3/envs" "${HOME}/anaconda3/envs" "/opt/conda/envs"; do
+                [[ -d "${env_base}" ]] || continue
+                for env_name in grounded_sam2 gsam2 sam2 preprocess; do
+                    cand_py="${env_base}/${env_name}/bin/python"
+                    if [[ -x "${cand_py}" ]] && "${cand_py}" -c "import hydra, iopath, torch" >/dev/null 2>&1; then
+                        GSAM2_PYTHON="${cand_py}"
+                        echo "[INFO] Auto-detected Grounded-SAM-2 Python at: ${GSAM2_PYTHON}"
+                        break 2
+                    fi
+                done
+            done
+        fi
+    fi
+    if [[ -z "${GSAM2_PYTHON}" ]]; then
+        echo "[ERROR] Grounded-SAM-2 requires 'hydra-core' and 'iopath' in the active env (${PYTHON_BIN})." >&2
+        echo "        Install safely WITHOUT touching PyTorch/transformers/diffusers:" >&2
+        echo "          pip install hydra-core iopath" >&2
+        echo "        Or pass an existing SAM2 env via --gsam2-python /path/to/env/bin/python," >&2
+        echo "        or disable FG/BG decoupling via --no-fg-decouple." >&2
+        exit 1
+    fi
+fi
+
 # ---------- Auto-discover isolated COLMAP / GLOMAP bin without touching trajcrafter env ----------
 if [[ -n "${COLMAP_BIN_DIR}" && -d "${COLMAP_BIN_DIR}" ]]; then
     export TRAJ_STAB_COLMAP_BIN_DIR="${COLMAP_BIN_DIR}"
     export PATH="${PATH}:${COLMAP_BIN_DIR}"
+fi
+if [[ -n "${GLOMAP_BIN_DIR}" && -d "${GLOMAP_BIN_DIR}" ]]; then
+    export TRAJ_STAB_GLOMAP_BIN_DIR="${GLOMAP_BIN_DIR}"
+    export PATH="${PATH}:${GLOMAP_BIN_DIR}"
 fi
 
 if [[ -z "${SPARSE_DIR}" && -z "${EXTERNAL_TRAJ_PT}" && -z "${TRAJ_STAB_COLMAP_BIN_DIR:-}" ]] && ! command -v colmap >/dev/null 2>&1; then
@@ -256,6 +377,31 @@ if [[ -z "${SPARSE_DIR}" && -z "${EXTERNAL_TRAJ_PT}" && -z "${TRAJ_STAB_COLMAP_B
     fi
 fi
 
+if [[ -z "${SPARSE_DIR}" && -z "${EXTERNAL_TRAJ_PT}" && ( "${SFM_BACKEND}" == "glomap" || "${SFM_BACKEND}" == "auto" ) && -z "${TRAJ_STAB_GLOMAP_BIN_DIR:-}" ]] && ! command -v glomap >/dev/null 2>&1; then
+    FOUND_GLOMAP=""
+    if [[ -d "${CONDA_ENV_SEARCH_ROOT}" ]]; then
+        FOUND_GLOMAP="$(find "${CONDA_ENV_SEARCH_ROOT}" -maxdepth 3 -path "*/bin/glomap" -type f 2>/dev/null | head -n 1 || true)"
+    fi
+    if [[ -z "${FOUND_GLOMAP}" ]]; then
+        for base in "${HOME}/miniconda3/envs" "${HOME}/anaconda3/envs" "/opt/conda/envs"; do
+            if [[ -d "${base}" ]]; then
+                FOUND_GLOMAP="$(find "${base}" -maxdepth 3 -path "*/bin/glomap" -type f 2>/dev/null | head -n 1 || true)"
+                [[ -n "${FOUND_GLOMAP}" ]] && break
+            fi
+        done
+    fi
+    if [[ -n "${FOUND_GLOMAP}" ]]; then
+        FOUND_GDIR="$(dirname "${FOUND_GLOMAP}")"
+        echo "[INFO] Auto-detected isolated GLOMAP at: ${FOUND_GLOMAP}"
+        export TRAJ_STAB_GLOMAP_BIN_DIR="${FOUND_GDIR}"
+        export PATH="${PATH}:${FOUND_GDIR}"
+    elif [[ "${SFM_BACKEND}" == "glomap" ]]; then
+        echo "[ERROR] 'glomap' not found in PATH or under ${CONDA_ENV_SEARCH_ROOT}." >&2
+        echo "        Pass --glomap-bin <dir>, install glomap, or fall back via --sfm-backend colmap-global." >&2
+        exit 1
+    fi
+fi
+
 # ---------- Prepare output folder names ----------
 STAMP="$(date +%Y%m%d_%H%M)"
 if [[ -z "${OUT_NAME}" ]]; then
@@ -278,10 +424,17 @@ echo "============================================================"
 echo " Output Root : ${VIDEO_OUT_ROOT}"
 echo " Python      : ${PYTHON_BIN}"
 echo " Config      : ${CONFIG_PATH}"
+echo " SfM Backend : ${SFM_BACKEND}"
 echo " Stab Type   : ${STAB_TYPE}"
 echo " Backend     : ${INPAINT_BACKEND}"
 echo " Out Max Res : ${OUT_MAX_RES}"
 echo " Crop Ratio  : ${CROP_RATIO}"
+if [[ "${FG_DECOUPLE}" == "true" ]]; then
+    echo " FG Decouple : on (prompt=\"${FG_PROMPT}\", bg_dilate=${FG_BG_DILATE}px, shadow=${FG_SHADOW_PX}px, matte=${FG_MATTE_RADIUS}px)"
+    echo " GroundSAM2  : ${GSAM2_ROOT} (python=${GSAM2_PYTHON:-auto})"
+else
+    echo " FG Decouple : off"
+fi
 echo " FG Protect  : $( [[ "${NO_FG_PROTECT}" == "true" ]] && echo "off" || echo "on (gap=${FG_DEPTH_GAP})" )"
 if [[ -n "${EXTERNAL_TRAJ_PT}" ]]; then
     echo " Resume Traj : ${EXTERNAL_TRAJ_PT}"
@@ -318,7 +471,36 @@ else
         TRAJ_CMD+=(--video "${VIDEO_PATH}" --stride "${EXTRACT_STRIDE}")
     fi
 
-    echo "[Step 1/2] Generating stabilized camera trajectory..."
+    if [[ "${FG_DECOUPLE}" == "true" ]]; then
+        if [[ -n "${EXTERNAL_FG_MASK_DIR}" ]]; then
+            TRAJ_CMD+=(--fg_mask_dir "${EXTERNAL_FG_MASK_DIR}")
+        else
+            TRAJ_CMD+=(
+                --enable_fg_seg
+                --gsam2_root "${GSAM2_ROOT}"
+                --gsam2_prompt "${FG_PROMPT}"
+                --gsam2_step "${GSAM2_STEP}"
+                --gsam2_box_threshold "${GSAM2_BOX_THRESH}"
+                --gsam2_text_threshold "${GSAM2_TEXT_THRESH}"
+                --gsam2_max_side "${GSAM2_MAX_SIDE}"
+                --colmap_mask_dilate_px "${COLMAP_MASK_DILATE}"
+            )
+            if [[ -n "${GSAM2_PYTHON}" ]]; then
+                TRAJ_CMD+=(--gsam2_python "${GSAM2_PYTHON}")
+            fi
+            if [[ -n "${GSAM2_RUNNER}" ]]; then
+                TRAJ_CMD+=(--gsam2_runner "${GSAM2_RUNNER}")
+            fi
+            if [[ -n "${GSAM2_CHECKPOINT}" ]]; then
+                TRAJ_CMD+=(--gsam2_checkpoint "${GSAM2_CHECKPOINT}")
+            fi
+            if [[ -n "${GSAM2_CONFIG}" ]]; then
+                TRAJ_CMD+=(--gsam2_config "${GSAM2_CONFIG}")
+            fi
+        fi
+    fi
+
+    echo "[Step 1/2] Generating stabilized camera trajectory (sfm=${SFM_BACKEND}, fg_seg=${FG_DECOUPLE})..."
     CUDA_VISIBLE_DEVICES="${GPU_ID}" "${TRAJ_CMD[@]}"
 
     TRAJ_PT="${TRAJ_OUT_DIR}/trajectorycrafter_poses.pt"
@@ -404,6 +586,19 @@ fi
 if [[ "${NO_BICUBIC_REFINE}" == "true" ]]; then
     TC_CMD+=(--no_bicubic_refine)
 fi
+if [[ "${FG_DECOUPLE}" != "true" ]]; then
+    TC_CMD+=(--no_fg_decouple)
+else
+    TC_CMD+=(
+        --fg_bg_dilate_px "${FG_BG_DILATE}"
+        --fg_shadow_px "${FG_SHADOW_PX}"
+        --fg_matte_radius "${FG_MATTE_RADIUS}"
+        --fg_occl_depth_margin "${FG_OCCL_MARGIN}"
+    )
+    if [[ -n "${EXTERNAL_FG_MASK_DIR}" ]]; then
+        TC_CMD+=(--fg_mask_dir "${EXTERNAL_FG_MASK_DIR}")
+    fi
+fi
 if [[ -n "${DEPTH_WINDOW_SIZE}" ]]; then
     TC_CMD+=(--window_size "${DEPTH_WINDOW_SIZE}")
 fi
@@ -424,12 +619,21 @@ if [[ "${KEEP_INTERMEDIATE}" != "true" && "${RENDER_ONLY}" != "true" && -z "${SP
         echo "[Cleanup] Removing temporary frame images & COLMAP workspace: ${SFM_WORK_DIR}"
         rm -rf "${SFM_WORK_DIR}"
     fi
+    for tmp_mask_dir in "${TRAJ_OUT_DIR}/fg_masks" "${TRAJ_OUT_DIR}/fg_instance_ids"; do
+        if [[ -d "${tmp_mask_dir}" ]]; then
+            echo "[Cleanup] Removing temporary foreground mask folder: ${tmp_mask_dir}"
+            rm -rf "${tmp_mask_dir}"
+        fi
+    done
 fi
 
 echo "============================================================"
-echo "[ALL DONE] (backend=${INPAINT_BACKEND}, crop_ratio=${CROP_RATIO})"
+echo "[ALL DONE] (backend=${INPAINT_BACKEND}, sfm=${SFM_BACKEND}, fg_decouple=${FG_DECOUPLE}, crop_ratio=${CROP_RATIO})"
 echo "  Trajectory    : ${TRAJ_OUT_DIR}"
 echo "  Blended (HD)  : ${VIDEO_OUT_ROOT}/video_${STAB_TYPE}/gen_blended.mp4"
+if [[ "${FG_DECOUPLE}" == "true" ]]; then
+    echo "  Static BG (HD): ${VIDEO_OUT_ROOT}/video_${STAB_TYPE}/bg_clean.mp4"
+fi
 echo "  Raw Inpaint   : ${VIDEO_OUT_ROOT}/video_${STAB_TYPE}/gen.mp4"
 echo "  Compare (HD)  : ${VIDEO_OUT_ROOT}/video_${STAB_TYPE}/viz_blended.mp4"
 if [[ -n "${VIDEO_PATH}" ]]; then

@@ -6,43 +6,53 @@
 
 ## 一、常用运行指令速查
 
-### 1. 一键全流程视频防抖（最推荐）
+### 1. 一键全流程视频防抖（最推荐：Grounded-SAM-2 前背景分离 + GLOMAP + 单遍 ProPainter）
 
-输入原始抖动视频，自动完成：`抽帧 → COLMAP 位姿估计 → StabiGS 轨迹去抖 → DepthCrafter 3D 点云重投影 → ProPainter 高清纯补洞（默认，或切回 5B 扩散） → 高清羽化贴回 & 合回原音轨 → 自动清理中间图片与临时目录`。
+输入原始抖动视频，自动完成：`抽帧 → Grounded-SAM-2 动态前景分割（默认提示词 "person"） → 屏蔽动态区跑 GLOMAP 位姿估计 & 畸变同步重映射 → StabiGS 轨迹去抖 → 纯静态背景 6-DoF 投影 + 单遍 ProPainter 补全 → 前景平面单应刚性稳像 + RGB 引导滤波发丝精细抠图/去色溢 + 脚底接触阴影融合 & 静态遮挡校验 → 合回原音轨 → 自动清理中间图片与临时目录`。
 
-> **ProPainter 路径约定（默认模式必需）**：请将 ProPainter 源码与权重放在 `/Data/yanjiahui/datasets/TrajectoryCrafter/ProPainter/`，其中 `weights/` 目录下包含 `ProPainter.pth`、`recurrent_flow_completion.pth`、`raft-things.pth`。在默认的 `--inpaint-backend propainter` 模式下，脚本会**完全跳过 BLIP-2 和 5B CogVideoX 模型加载**，速度大幅提升，且已知有效区域 100% 保留高分辨率原图锐利像素。
+> **依赖与目录约定**：
+> - **ProPainter 与 Grounded-SAM-2 放同一目录**：脚本默认自动探测 `${DATA_ROOT}/ProPainter`（或 `~/preprocess/ProPainter`），并自动定位同目录下的 `Grounded-SAM-2` 文件夹（也可通过 `--propainter-root` / `--gsam2-root` 显式指定）。
+> - **在 `trajcrafter` 环境中直接运行 Grounded-SAM-2**：现有环境已含 `torch==2.4.0` 与 `transformers==4.47`（可直接驱动 HuggingFace GroundingDINO，**无需编译 GroundingDINO C++ CUDA 扩展，也不需要 `supervision`**），只需补装 2 个纯轻量依赖：
+>   ```bash
+>   pip install hydra-core iopath
+>   ```
+>   （完全不会改动 `torch` / `transformers` / `diffusers` / `xformers`；若服务器已有独立 `grounded_sam2` / `preprocess` 环境，脚本也会自动探测或支持 `--gsam2-python` 指定）。
 
 ```bash
 cd ~/TrajectoryCrafter
 conda activate trajcrafter
 
-# 1）默认推荐：6-DoF 轨迹防抖 + ProPainter 高清纯补洞（24GB 显存友好、自动 OOM 降配重试、结束后自动删临时文件）
+# 1）默认推荐：Grounded-SAM-2 ("person") + GLOMAP + 前背景分层 6-DoF + 单遍 ProPainter（24GB 显存友好）
 ./traj_stabilizer/run_stabilize_server.sh /Data/yanjiahui/datasets/TrajectoryCrafter/videos/你的视频.mp4
 
-# 2）剧烈走路 / 跑步导致边缘黑洞超过 15% 时：加入轻度 6% 中心缩放裁剪（四周各裁约 3%）
-./traj_stabilizer/run_stabilize_server.sh /Data/yanjiahui/datasets/TrajectoryCrafter/videos/你的视频.mp4 --crop-ratio 0.06
+# 2）自定义动态前景提示词（如人物+车辆）并配合轻度 6% 裁边缩小黑边
+./traj_stabilizer/run_stabilize_server.sh /Data/yanjiahui/datasets/TrajectoryCrafter/videos/你的视频.mp4 \
+    --fg-prompt "person. car." --crop-ratio 0.06
 
-# 3）使用全局 SfM（colmap-global）处理 COLMAP 增量建图失败的长视频
+# 3）关闭前背景分离（退回纯单层 6-DoF 防抖，适合纯风景无动态人物视频）
+./traj_stabilizer/run_stabilize_server.sh /Data/yanjiahui/datasets/TrajectoryCrafter/videos/你的视频.mp4 --no-fg-decouple
+
+# 4）切换 SfM 后端（默认 glomap；若无 glomap 可换 colmap-global 或 colmap）
 ./traj_stabilizer/run_stabilize_server.sh /Data/yanjiahui/datasets/TrajectoryCrafter/videos/你的视频.mp4 --sfm-backend colmap-global
 
-# 4）切回原版 5B TrajectoryCrafter 扩散补洞后端（100% 向后兼容）
+# 5）切回原版 5B TrajectoryCrafter 扩散补洞后端（同样支持前背景分层）
 ./traj_stabilizer/run_stabilize_server.sh /Data/yanjiahui/datasets/TrajectoryCrafter/videos/你的视频.mp4 --inpaint-backend diffusion
 
-# 5）先用前 60 帧快速试效果（推荐新视频先试）
+# 6）先用前 60 帧快速试效果（推荐新视频先试）
 ./traj_stabilizer/run_stabilize_server.sh /Data/yanjiahui/datasets/TrajectoryCrafter/videos/你的视频.mp4 --num-frames 60
 
-# 6）几秒钟快速预览防抖投影 render.mp4（不跑补洞，用于检查轨迹和深度对齐是否正常）
+# 7）几秒钟快速预览纯静态背景防抖投影 render.mp4（不跑补洞）
 ./traj_stabilizer/run_stabilize_server.sh /Data/yanjiahui/datasets/TrajectoryCrafter/videos/你的视频.mp4 --render-only
 
-# 7）纯旋转防抖兜底（当 6-DoF 深度对齐不准或动态物体太多时使用）
+# 8）纯旋转防抖兜底（免深度尺度依赖）
 ./traj_stabilizer/run_stabilize_server.sh /Data/yanjiahui/datasets/TrajectoryCrafter/videos/你的视频.mp4 --stab-type rotation_only
 
-# 8）已有 COLMAP sparse/0 时直接复用（跳过抽帧和 COLMAP）
+# 9）已有 COLMAP/GLOMAP sparse/0 时直接复用（跳过抽帧与 SfM）
 ./traj_stabilizer/run_stabilize_server.sh \
     --sparse /path/to/colmap/sparse/0 \
     --image-dir /path/to/images
 
-# 9）只生成去抖相机轨迹（不跑重投影与补洞）
+# 10）只生成去抖相机轨迹（含对齐的前景 Mask，不跑重投影与补洞）
 ./traj_stabilizer/run_stabilize_server.sh /Data/yanjiahui/datasets/TrajectoryCrafter/videos/你的视频.mp4 --traj-only
 ```
 
@@ -164,7 +174,16 @@ CUDA_VISIBLE_DEVICES=0 python inference.py \
 | `--propainter-fp32` | 关闭（默认 `--fp16`） | 关闭 ProPainter 的 `--fp16` 半精度推理 |
 | `--config` | `configs/pspline_global.yaml` | 轨迹去抖算法配置文件（详见下文“三、4 套轨迹去抖配置文件怎么选”） |
 | `--stab-type` | `6dof` | 防抖自由度：`6dof`（旋转+平移全防抖，需深度尺度对齐）；`rotation_only`（纯旋转防抖，免深度尺度依赖，最稳妥的兜底选项） |
-| `--sfm-backend` | `auto` | 位姿估计后端：`auto`（有 `glomap` 用 `glomap`，否则用 `colmap` 增量建图），也可显式指定 `colmap` / `glomap` / `colmap-global` |
+| `--sfm-backend` | `glomap` | 位姿估计后端：默认 `glomap`（高速全局建图）；可选 `auto` / `colmap` / `colmap-global` |
+| `--fg-prompt` | `"person"` | Grounded-SAM-2 动态前景提示词（自动转为小写句点分隔格式如 `"person."`；多类别如 `"person. car."`） |
+| `--no-fg-decouple` | 关闭（默认开启） | 关闭 Grounded-SAM-2 前背景分离与分层合成，回退至单层 6-DoF 防抖 |
+| `--gsam2-root` | ProPainter 同级 `Grounded-SAM-2` | Grounded-SAM-2 仓库根目录（含 `sam2/` 与 `checkpoints/`） |
+| `--gsam2-python` | 自动探测 | 指定运行 Grounded-SAM-2 的 Python 解释器（默认先检测当前 `trajcrafter` 环境，缺依赖则自动搜索独立 conda 环境） |
+| `--fg-bg-dilate` | `10` | 纯静态背景重投影前对前景 Mask 外扩抹除的像素半径（清除发丝外溢与深度飞点） |
+| `--fg-shadow-px` | `16` | 脚底接触阴影的向下擦除与柔和乘法迁移高度（`0` 关闭） |
+| `--fg-matte-radius` | `4` | 前景边缘 RGB 引导滤波（Guided Filter）发丝软 Alpha 抠图半径 |
+| `--fg-occl-margin` | `0.25` | 静态近景（如路灯杆）反遮挡动态前景的相对深度门控阈值（`0` 关闭） |
+| `--colmap-mask-dilate` | `8` | 传给 GLOMAP/COLMAP 特征提取排除动态区的 Mask 外扩像素半径 |
 | `--start-frame` | `0` | 从第几帧开始生成视频 |
 | `--num-frames` | 全部帧 | 生成总帧数；不填则自动分块跑完整条视频 |
 | `--stride` | `1` | 从视频抽帧的步长（如 `2` 表示隔一帧抽一帧；正常防抖建议保持 `1`） |

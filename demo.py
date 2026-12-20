@@ -16,13 +16,16 @@ from models.propainter_runner import ProPainterRunConfig, run_propainter_inpaint
 from models.stabilize_utils import (
     align_disparity_to_colmap,
     blend_warped_with_inpaint,
+    build_bg_exclusion_and_shadow_masks,
     build_hybrid_reference,
     center_crop_and_resize_video,
     compute_chunk_windows,
     compute_flying_pixel_mask,
     cosine_blend_weights,
     downsample_masked_video_and_mask,
+    estimate_smoothed_foreground_depths,
     load_aligned_frames,
+    load_foreground_masks,
     load_stabilized_pose_data,
     match_color_and_luminance,
     mux_source_audio,
@@ -31,6 +34,7 @@ from models.stabilize_utils import (
     probe_video_fps,
     scale_intrinsics,
     upsample_depth_edge_aware,
+    warp_and_composite_foreground_layer,
     warp_frame_homography_bicubic,
 )
 from models.utils import *
@@ -753,11 +757,51 @@ class TrajCrafter:
         flying_thresh = float(getattr(opts, "flying_pixel_thresh", 0.08))
         is_rot_only = str(opts.stab_type).lower() == "rotation_only"
 
+        no_fg_decouple = bool(getattr(opts, "no_fg_decouple", False))
+        fg_mask_dir_opt = getattr(opts, "fg_mask_dir", None)
+        fg_inst_dir_opt = getattr(opts, "fg_instance_dir", None)
+        resolved_fg_mask_dir = (
+            Path(fg_mask_dir_opt).resolve() if fg_mask_dir_opt else pose_data.fg_mask_dir
+        )
+        resolved_fg_inst_dir = (
+            Path(fg_inst_dir_opt).resolve() if fg_inst_dir_opt else pose_data.fg_instance_dir
+        )
+        fg_bg_dilate_px = max(0, int(getattr(opts, "fg_bg_dilate_px", 10)))
+        fg_shadow_px = max(0, int(getattr(opts, "fg_shadow_px", 16)))
+        fg_matte_radius = max(1, int(getattr(opts, "fg_matte_radius", 4)))
+        fg_occl_depth_margin = max(0.0, float(getattr(opts, "fg_occl_depth_margin", 0.25)))
+
+        use_fg_decouple = (
+            (not no_fg_decouple)
+            and (resolved_fg_mask_dir is not None)
+            and resolved_fg_mask_dir.is_dir()
+        )
+        fg_mask_n1hw: torch.Tensor | None = None
+        fg_inst_nhw: np.ndarray | None = None
+        if use_fg_decouple:
+            assert resolved_fg_mask_dir is not None
+            fg_mask_n1hw, fg_inst_nhw = load_foreground_masks(
+                resolved_fg_mask_dir,
+                names,
+                warp_w,
+                warp_h,
+                fg_instance_dir=resolved_fg_inst_dir,
+            )
+            if not bool(fg_mask_n1hw.any()):
+                print(
+                    "==> [Stabilize] Foreground masks are empty across all frames; "
+                    "continuing with standard static stabilization."
+                )
+                use_fg_decouple = False
+                fg_mask_n1hw = None
+                fg_inst_nhw = None
+
         print(
             f"==> [Stabilize] backend={inpaint_backend}, frames={n_frames} [{start}..{end - 1}] "
             f"(filled_missing={len(pose_data.filled_missing_indices)}), "
             f"stab_type={opts.stab_type}, depth_res={proc_w}x{proc_h}, warp_res={warp_w}x{warp_h}, "
             f"sample={sample_w}x{sample_h}, crop_ratio={crop_ratio:.3f}, "
+            f"fg_decouple={use_fg_decouple} (bg_dilate={fg_bg_dilate_px}px, shadow={fg_shadow_px}px), "
             f"fg_protect={fg_protect and not is_rot_only} (gap={fg_depth_gap:.2f}), "
             f"prefill_pinholes={do_prefill and not is_rot_only}, "
             f"bicubic_refine={do_bicubic_refine}, flying_thresh={flying_thresh:.3f}"
@@ -906,9 +950,31 @@ class TrajCrafter:
             )
             del raw_disp
 
+        # 4b. Estimate temporally-smoothed per-instance foreground anchor depths (6dof layered mode)
+        fg_inst_depths: dict[int, np.ndarray] | None = None
+        fg_depth_stats: dict = {}
+        if use_fg_decouple and fg_mask_n1hw is not None:
+            if depths_cpu is not None:
+                fg_inst_depths, fg_depth_stats = estimate_smoothed_foreground_depths(
+                    depths_cpu,
+                    fg_mask_n1hw,
+                    instance_ids_nhw=fg_inst_nhw,
+                    erode_px=3,
+                    smooth_window=15,
+                )
+                print(
+                    f"==> [Stabilize] Layered foreground depth anchoring: "
+                    f"instances={fg_depth_stats.get('num_instances', 0)}, "
+                    f"details={fg_depth_stats.get('instances', {})}"
+                )
+            else:
+                fg_depth_stats = {"mode": "rotation_only_planar"}
+
         # 5. Stabilized warping at HD warp resolution
         #    - rotation_only: exact depth-free Homography Bicubic Backward Warping (0% interior holes)
         #    - 6dof: edge-aware depth upsampling + flying-pixel filtering + backward bicubic refinement
+        #    - When fg_decouple=True, dilated dynamic foreground + foot shadow pixels are excluded
+        #      BEFORE warping so only pure static background is warped & inpainted once.
         #    Stores compact uint8 RGB + float16 mask/depth on CPU to keep host RAM low even at 1080p.
         pose_s_cpu = pose_data.pose_s[start:end].float()
         pose_t_cpu = pose_data.pose_t[start:end].float()
@@ -970,6 +1036,23 @@ class TrajCrafter:
                 w_frame_01, w_mask = warp_frame_homography_bicubic(
                     f_01, ps_i, pt_i, k_i, value_range=(0.0, 1.0)
                 )
+                if use_fg_decouple and fg_mask_n1hw is not None:
+                    bg_excl_i, _ = build_bg_exclusion_and_shadow_masks(
+                        fg_mask_n1hw[i : i + 1].to(opts.device),
+                        bg_dilate_px=fg_bg_dilate_px,
+                        shadow_extend_px=fg_shadow_px,
+                    )
+                    if bool(bg_excl_i.any()):
+                        excl_w, _ = warp_frame_homography_bicubic(
+                            bg_excl_i.float(), ps_i, pt_i, k_i, value_range=(0.0, 1.0)
+                        )
+                        is_excl_w = excl_w > 0.1
+                        w_mask = torch.where(is_excl_w, torch.zeros_like(w_mask), w_mask)
+                        w_frame_01 = torch.where(
+                            is_excl_w.expand_as(w_frame_01),
+                            torch.zeros_like(w_frame_01),
+                            w_frame_01,
+                        )
                 cond_u8[i] = (
                     (w_frame_01[0] * 255.0 + 0.5).clamp(0.0, 255.0).to(torch.uint8).cpu()
                 )
@@ -994,11 +1077,21 @@ class TrajCrafter:
                     )
                     d_i = depths_cpu[i : i + 1].to(opts.device)
 
-                src_mask1: torch.Tensor | None = None
+                keep_src: torch.Tensor | None = None
                 if flying_thresh > 0.0:
                     fly = compute_flying_pixel_mask(d_i, rel_grad_thresh=flying_thresh)
                     flying_removed_px += int(fly.sum().item())
-                    src_mask1 = (~fly).to(d_i.dtype)
+                    keep_src = ~fly
+                if use_fg_decouple and fg_mask_n1hw is not None:
+                    bg_excl_i, _ = build_bg_exclusion_and_shadow_masks(
+                        fg_mask_n1hw[i : i + 1].to(opts.device),
+                        bg_dilate_px=fg_bg_dilate_px,
+                        shadow_extend_px=fg_shadow_px,
+                    )
+                    keep_src = (~bg_excl_i) if keep_src is None else (keep_src & (~bg_excl_i))
+                src_mask1: torch.Tensor | None = (
+                    keep_src.to(d_i.dtype) if keep_src is not None else None
+                )
 
                 w_frame, w_mask, w_depth, _ = self.funwarp.forward_warp(
                     f_i,
@@ -1022,7 +1115,8 @@ class TrajCrafter:
 
         if depths_cpu is not None:
             del depths_cpu
-        del pose_s_cpu, pose_t_cpu, K_warp_cpu
+        if not use_fg_decouple:
+            del pose_s_cpu, pose_t_cpu, K_warp_cpu
         if frames_np is not None:
             del frames_np
         gc.collect()
@@ -1209,6 +1303,52 @@ class TrajCrafter:
                     ).clamp(0.0, 1.0)
                     blended_hi = (blended_hi.permute(1, 0, 2, 3) * 255.0 + 0.5).to(torch.uint8)
 
+            # Layered Foreground-Background Compositing (when Grounded-SAM-2 masks are active)
+            if use_fg_decouple and fg_mask_n1hw is not None:
+                bg_clean_path = os.path.join(opts.save_dir, "bg_clean.mp4")
+                save_video(blended_hi.permute(1, 2, 3, 0), bg_clean_path, fps=out_fps)
+                print(
+                    f"==> [Stabilize] Saved pure static background video -> {bg_clean_path}; "
+                    f"compositing rigidly-stabilized foreground layer..."
+                )
+                blended_hi, fg_comp_stats = warp_and_composite_foreground_layer(
+                    bg_clean_hi=blended_hi,
+                    src_frames_u8=frames_hi.permute(1, 0, 2, 3),
+                    fg_mask_n1hw=fg_mask_n1hw,
+                    pose_s_n44=pose_s_cpu,
+                    pose_t_n44=pose_t_cpu,
+                    K_n33=K_warp_cpu,
+                    inst_depths=fg_inst_depths,
+                    instance_ids_nhw=fg_inst_nhw,
+                    bg_valid_raw_n1hw=mask_hi.permute(1, 0, 2, 3),
+                    bg_wdepth_n1hw=(
+                        wdepth_hi.permute(1, 0, 2, 3) if wdepth_hi is not None else None
+                    ),
+                    crop_box_xyxy=crop_stats.get("crop_box_xyxy"),
+                    shadow_extend_px=fg_shadow_px,
+                    matte_radius=fg_matte_radius,
+                    occl_depth_margin=fg_occl_depth_margin,
+                    device=opts.device,
+                )
+                fg_report = {
+                    "fg_mask_dir": str(resolved_fg_mask_dir),
+                    "fg_instance_dir": (
+                        str(resolved_fg_inst_dir) if resolved_fg_inst_dir is not None else None
+                    ),
+                    "bg_dilate_px": fg_bg_dilate_px,
+                    "depth_anchoring": fg_depth_stats,
+                    "compositing": fg_comp_stats,
+                }
+                (Path(opts.save_dir) / "fg_decouple_stats.json").write_text(
+                    json.dumps(fg_report, indent=2, ensure_ascii=False), encoding="utf-8"
+                )
+                print(
+                    f"==> [Stabilize] Foreground layer composited: "
+                    f"frames={fg_comp_stats['frames_with_foreground']}/{n_frames}, "
+                    f"avg_fg={fg_comp_stats['mean_composited_fg_ratio']*100:.2f}%, "
+                    f"occl_gated_px={fg_comp_stats['static_occluder_gated_pixels']}"
+                )
+
             blended_path = os.path.join(opts.save_dir, "gen_blended.mp4")
             save_video(blended_hi.permute(1, 2, 3, 0), blended_path, fps=out_fps)
             if opts.source_video is not None:
@@ -1225,6 +1365,9 @@ class TrajCrafter:
                 fps=out_fps,
             )
             del frames_hi, cond_hi, mask_hi, wdepth_hi, pp_inpainted, blended_hi, viz_hi
+            if use_fg_decouple:
+                del pose_s_cpu, pose_t_cpu, K_warp_cpu, fg_mask_n1hw
+                fg_inst_nhw = None
 
             if not keep_intermediate and pp_work_dir.is_dir():
                 shutil.rmtree(pp_work_dir, ignore_errors=True)
@@ -1447,6 +1590,36 @@ class TrajCrafter:
                 match_color=do_color_match,
                 out_dtype=torch.uint8,
             )
+            if use_fg_decouple and fg_mask_n1hw is not None:
+                bg_clean_path = os.path.join(opts.save_dir, "bg_clean.mp4")
+                save_video(blended_hi.permute(1, 2, 3, 0), bg_clean_path, fps=out_fps)
+                blended_hi, fg_comp_stats = warp_and_composite_foreground_layer(
+                    bg_clean_hi=blended_hi,
+                    src_frames_u8=frames_hi_u8.permute(1, 0, 2, 3),
+                    fg_mask_n1hw=fg_mask_n1hw,
+                    pose_s_n44=pose_s_cpu,
+                    pose_t_n44=pose_t_cpu,
+                    K_n33=K_warp_cpu,
+                    inst_depths=fg_inst_depths,
+                    instance_ids_nhw=fg_inst_nhw,
+                    bg_valid_raw_n1hw=mask_hi_f16.permute(1, 0, 2, 3),
+                    bg_wdepth_n1hw=(
+                        wdepth_hi_f16.permute(1, 0, 2, 3) if wdepth_hi_f16 is not None else None
+                    ),
+                    crop_box_xyxy=crop_stats.get("crop_box_xyxy"),
+                    shadow_extend_px=fg_shadow_px,
+                    matte_radius=fg_matte_radius,
+                    occl_depth_margin=fg_occl_depth_margin,
+                    device=opts.device,
+                )
+                (Path(opts.save_dir) / "fg_decouple_stats.json").write_text(
+                    json.dumps(
+                        {"depth_anchoring": fg_depth_stats, "compositing": fg_comp_stats},
+                        indent=2,
+                        ensure_ascii=False,
+                    ),
+                    encoding="utf-8",
+                )
             blended_path = os.path.join(opts.save_dir, "gen_blended.mp4")
             save_video(blended_hi.permute(1, 2, 3, 0), blended_path, fps=out_fps)
 

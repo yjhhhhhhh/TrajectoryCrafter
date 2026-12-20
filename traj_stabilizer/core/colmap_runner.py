@@ -13,11 +13,17 @@ log = logging.getLogger(__name__)
 
 
 def _resolve_executable(name: str) -> str | None:
-    bin_dir = os.environ.get("TRAJ_STAB_COLMAP_BIN_DIR")
-    if bin_dir:
-        candidate = Path(bin_dir) / name
-        if candidate.is_file() and os.access(candidate, os.X_OK):
-            return str(candidate)
+    env_keys = (
+        ("TRAJ_STAB_GLOMAP_BIN_DIR", "TRAJ_STAB_COLMAP_BIN_DIR")
+        if name == "glomap"
+        else ("TRAJ_STAB_COLMAP_BIN_DIR", "TRAJ_STAB_GLOMAP_BIN_DIR")
+    )
+    for key in env_keys:
+        bin_dir = os.environ.get(key)
+        if bin_dir:
+            candidate = Path(bin_dir) / name
+            if candidate.is_file() and os.access(candidate, os.X_OK):
+                return str(candidate)
     return shutil.which(name)
 
 
@@ -189,7 +195,7 @@ def run_colmap_sfm(
     use_gpu: bool = True,
     matcher: str = "sequential",
     sequential_overlap: int = 30,
-    sfm_backend: str = "auto",
+    sfm_backend: str = "glomap",
     overwrite: bool = True,
     convert_to_txt: bool = False,
     undistort: bool = True,
@@ -231,7 +237,11 @@ def run_colmap_sfm(
             f"sfm_backend must be 'auto', 'colmap', 'glomap', or 'colmap-global'; got {sfm_backend!r}"
         )
     if backend == "glomap" and glomap_bin is None:
-        raise SfMError("glomap executable not found in PATH.")
+        raise SfMError(
+            "glomap executable not found in PATH or isolated conda env. "
+            "Install glomap (or pass --glomap-bin <dir>), or fall back via "
+            "--sfm-backend colmap-global or --sfm-backend colmap."
+        )
 
     matcher = matcher.lower()
     if matcher not in {"sequential", "exhaustive"}:

@@ -24,18 +24,21 @@ from __future__ import annotations
 
 import argparse
 import logging
+import shutil
 import sys
 from pathlib import Path
 
 import numpy as np
 
-# Ensure local `core` package is importable regardless of current working directory.
+# Ensure local `core` package and repo root (`models`) are importable regardless of cwd.
 _THIS_DIR = Path(__file__).resolve().parent
-if str(_THIS_DIR) not in sys.path:
-    sys.path.insert(0, str(_THIS_DIR))
+_REPO_ROOT = _THIS_DIR.parent
+for _p in (str(_THIS_DIR), str(_REPO_ROOT)):
+    if _p not in sys.path:
+        sys.path.insert(0, _p)
 
 from core.colmap_io import read_colmap_scene
-from core.colmap_runner import run_colmap_sfm
+from core.colmap_runner import _select_best_sparse_model, run_colmap_sfm
 from core.config import load_config
 from core.exporter import export_for_trajectorycrafter
 from core.frame_optimizer import FrameTrajectoryOptimizer
@@ -95,13 +98,13 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--stride", type=int, default=1, help="Frame sampling stride when extracting from video.")
     p.add_argument("--max_frames", type=int, default=None, help="Optional cap on extracted frame count.")
 
-    # COLMAP SfM options (only when --sparse is not set)
+    # COLMAP / GLOMAP SfM options (only when --sparse is not set)
     p.add_argument(
         "--sfm_backend",
         type=str,
-        default="auto",
+        default="glomap",
         choices=["auto", "colmap", "glomap", "colmap-global"],
-        help="SfM backend: auto (glomap if installed else colmap), colmap, glomap, or colmap-global.",
+        help="SfM backend: glomap (default), auto (glomap if installed else colmap), colmap, or colmap-global.",
     )
     p.add_argument("--camera_model", type=str, default="SIMPLE_RADIAL", help="COLMAP camera model.")
     p.add_argument("--multi_camera", action="store_true", help="Do not share intrinsics across frames.")
@@ -112,6 +115,72 @@ def build_parser() -> argparse.ArgumentParser:
         "--no_undistort",
         action="store_true",
         help="Skip COLMAP image_undistorter (recommended to keep undistort enabled unless frames are already pinhole).",
+    )
+
+    # Dynamic foreground segmentation (Grounded-SAM-2) for masked SfM + layered stabilization
+    p.add_argument(
+        "--enable_fg_seg",
+        action="store_true",
+        help="Run Grounded-SAM-2 to segment dynamic foregrounds before SfM and export aligned masks for layered stabilization.",
+    )
+    p.add_argument(
+        "--gsam2_root",
+        type=str,
+        default=None,
+        help="Path to Grounded-SAM-2 repository root (containing sam2/ and checkpoints/).",
+    )
+    p.add_argument(
+        "--gsam2_python",
+        type=str,
+        default=None,
+        help="Optional Python executable for Grounded-SAM-2 (defaults to current interpreter).",
+    )
+    p.add_argument(
+        "--gsam2_runner",
+        type=str,
+        default=None,
+        help="Optional custom Grounded-SAM-2 runner script (default uses built-in models/grounded_sam2_worker.py).",
+    )
+    p.add_argument(
+        "--gsam2_prompt",
+        type=str,
+        default="person",
+        help="Text prompt for Grounded-SAM-2 dynamic foreground segmentation (default: 'person').",
+    )
+    p.add_argument("--gsam2_checkpoint", type=str, default=None, help="Optional explicit SAM2 checkpoint path.")
+    p.add_argument("--gsam2_config", type=str, default=None, help="Optional explicit SAM2 Hydra config path.")
+    p.add_argument(
+        "--gsam2_grounding_model_id",
+        type=str,
+        default="IDEA-Research/grounding-dino-tiny",
+        help="HuggingFace model ID for GroundingDINO (default: IDEA-Research/grounding-dino-tiny).",
+    )
+    p.add_argument("--gsam2_step", type=int, default=20, help="Keyframe re-detection interval for SAM2 tracking.")
+    p.add_argument("--gsam2_box_threshold", type=float, default=0.35, help="GroundingDINO box confidence threshold.")
+    p.add_argument("--gsam2_text_threshold", type=float, default=0.25, help="GroundingDINO text confidence threshold.")
+    p.add_argument(
+        "--gsam2_max_side",
+        type=int,
+        default=1024,
+        help="Max image long edge passed to SAM2 tracker (0 = full resolution; default: 1024).",
+    )
+    p.add_argument(
+        "--colmap_mask_dilate_px",
+        type=int,
+        default=8,
+        help="Dilation radius (px) around dynamic foregrounds excluded from COLMAP/GLOMAP feature extraction.",
+    )
+    p.add_argument(
+        "--gsam2_device",
+        type=str,
+        default="cuda",
+        help="Device for Grounded-SAM-2 worker (default: cuda).",
+    )
+    p.add_argument(
+        "--fg_mask_dir",
+        type=str,
+        default=None,
+        help="Optional precomputed foreground binary mask directory (aligned with final image_dir).",
     )
 
     # Trajectory stabilization config
@@ -162,10 +231,58 @@ def main() -> None:
     # Step 1: Resolve COLMAP sparse reconstruction and corresponding image directory.
     sparse_dir: Path
     final_image_dir: Path | None = Path(args.image_dir).resolve() if args.image_dir else None
+    final_fg_mask_dir: Path | None = Path(args.fg_mask_dir).resolve() if args.fg_mask_dir else None
+    final_fg_instance_dir: Path | None = None
+
+    def _run_fg_segmentation(target_images_dir: Path):
+        from models.grounded_sam2_runner import GroundedSAM2Config, run_grounded_sam2_masks
+
+        if not args.gsam2_root:
+            raise SystemExit(
+                "Error: --enable_fg_seg requires --gsam2_root pointing to Grounded-SAM-2."
+            )
+        gsam_cfg = GroundedSAM2Config(
+            gsam2_root=Path(args.gsam2_root),
+            prompt=args.gsam2_prompt,
+            python_exe=args.gsam2_python,
+            custom_runner=args.gsam2_runner,
+            sam2_checkpoint=args.gsam2_checkpoint,
+            sam2_config=args.gsam2_config,
+            grounding_model_id=args.gsam2_grounding_model_id,
+            step=int(args.gsam2_step),
+            box_threshold=float(args.gsam2_box_threshold),
+            text_threshold=float(args.gsam2_text_threshold),
+            sam_max_side=int(args.gsam2_max_side),
+            dynamic_mask_dilate_px=0,
+            colmap_mask_dilate_px=int(args.colmap_mask_dilate_px),
+            device=args.gsam2_device,
+        )
+        log.info(
+            "Running Grounded-SAM-2 dynamic foreground segmentation on %s (prompt=%r)...",
+            target_images_dir,
+            args.gsam2_prompt,
+        )
+        return run_grounded_sam2_masks(
+            image_dir=target_images_dir,
+            workspace=work_dir / "dynamic_masks",
+            cfg=gsam_cfg,
+        )
 
     if args.sparse is not None:
         sparse_dir = Path(args.sparse).resolve()
         log.info("Using existing COLMAP sparse reconstruction: %s", sparse_dir)
+        if args.enable_fg_seg and final_fg_mask_dir is None:
+            if final_image_dir is None or not final_image_dir.is_dir():
+                raise SystemExit(
+                    "Error: --enable_fg_seg with --sparse requires --image_dir."
+                )
+            dyn_out = _run_fg_segmentation(final_image_dir)
+            final_fg_mask_dir = out_dir / "fg_masks"
+            final_fg_instance_dir = out_dir / "fg_instance_ids"
+            shutil.rmtree(final_fg_mask_dir, ignore_errors=True)
+            shutil.rmtree(final_fg_instance_dir, ignore_errors=True)
+            shutil.copytree(dyn_out.dynamic_mask, final_fg_mask_dir)
+            shutil.copytree(dyn_out.instance_mask, final_fg_instance_dir)
     else:
         if args.video is not None:
             extracted_dir = work_dir / "images"
@@ -185,11 +302,22 @@ def main() -> None:
                 "Error: You must specify one of --video, --image_dir, or --sparse."
             )
 
+        effective_mask_dir: str | Path | None = args.mask_dir
+        dyn_out = None
+        if args.enable_fg_seg:
+            dyn_out = _run_fg_segmentation(sfm_image_dir)
+            if effective_mask_dir is None:
+                effective_mask_dir = dyn_out.colmap_mask
+                log.info(
+                    "Passing Grounded-SAM-2 static mask to SfM (--ImageReader.mask_path=%s)",
+                    effective_mask_dir,
+                )
+
         log.info("Running SfM on %s (backend=%s)", sfm_image_dir, args.sfm_backend)
         sparse_dir, final_image_dir = run_colmap_sfm(
             sfm_image_dir,
             work_dir / "colmap",
-            mask_dir=args.mask_dir,
+            mask_dir=effective_mask_dir,
             camera_model=args.camera_model,
             single_camera=not args.multi_camera,
             use_gpu=not args.colmap_cpu,
@@ -198,7 +326,28 @@ def main() -> None:
             sfm_backend=args.sfm_backend,
             undistort=not args.no_undistort,
         )
-        log.info("COLMAP finished: sparse=%s, images=%s", sparse_dir, final_image_dir)
+        log.info("SfM finished: sparse=%s, images=%s", sparse_dir, final_image_dir)
+
+        if dyn_out is not None:
+            final_fg_mask_dir = out_dir / "fg_masks"
+            final_fg_instance_dir = out_dir / "fg_instance_ids"
+            if not args.no_undistort:
+                from models.grounded_sam2_runner import undistort_masks_with_colmap
+
+                raw_sparse, _ = _select_best_sparse_model(work_dir / "colmap" / "sparse")
+                undistort_masks_with_colmap(
+                    raw_dynamic_mask_dir=dyn_out.dynamic_mask,
+                    out_dynamic_mask_dir=final_fg_mask_dir,
+                    raw_sparse_dir=raw_sparse,
+                    undist_sparse_dir=sparse_dir,
+                    raw_instance_mask_dir=dyn_out.instance_mask,
+                    out_instance_mask_dir=final_fg_instance_dir,
+                )
+            else:
+                shutil.rmtree(final_fg_mask_dir, ignore_errors=True)
+                shutil.rmtree(final_fg_instance_dir, ignore_errors=True)
+                shutil.copytree(dyn_out.dynamic_mask, final_fg_mask_dir)
+                shutil.copytree(dyn_out.instance_mask, final_fg_instance_dir)
 
     # Step 2: Load COLMAP camera trajectory, intrinsics, and sparse 3D observations.
     scene = read_colmap_scene(sparse_dir, load_points3d=True)
@@ -253,6 +402,8 @@ def main() -> None:
         tc_width=tc_w,
         tc_height=tc_h,
         save_plots=not args.no_plots,
+        fg_mask_dir=final_fg_mask_dir,
+        fg_instance_dir=final_fg_instance_dir,
     )
 
     import json

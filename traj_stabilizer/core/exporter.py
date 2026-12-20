@@ -200,6 +200,8 @@ def export_for_trajectorycrafter(
     tc_width: int = 1024,
     tc_height: int = 576,
     save_plots: bool = True,
+    fg_mask_dir: str | Path | None = None,
+    fg_instance_dir: str | Path | None = None,
 ) -> dict[str, Path]:
     """Export stabilized trajectory in all formats needed by TrajectoryCrafter.
 
@@ -288,6 +290,10 @@ def export_for_trajectorycrafter(
         "image_names": list(scene.image_names),
         "image_dir": str(Path(image_dir).resolve()) if image_dir is not None else None,
         "sparse_dir": str(Path(sparse_dir).resolve()) if sparse_dir is not None else None,
+        "fg_mask_dir": str(Path(fg_mask_dir).resolve()) if fg_mask_dir is not None else None,
+        "fg_instance_dir": (
+            str(Path(fg_instance_dir).resolve()) if fg_instance_dir is not None else None
+        ),
         "sparse_obs": scene.sparse_obs,
         "ref_depth": float(ref_depth),
         "diagnostics": diag,

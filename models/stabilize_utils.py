@@ -33,6 +33,8 @@ class StabilizedPoseData:
     image_dir: Path
     sparse_obs: list[np.ndarray] | None
     filled_missing_indices: list[int]
+    fg_mask_dir: Path | None = None
+    fg_instance_dir: Path | None = None
 
 
 def _so3_log_np(R: np.ndarray, eps: float = 1e-7) -> np.ndarray:
@@ -225,6 +227,8 @@ def load_stabilized_pose_data(
 
     sparse_obs: list[np.ndarray] | None = None
     resolved_image_dir: Path | None = Path(image_dir).resolve() if image_dir else None
+    resolved_fg_mask_dir: Path | None = None
+    resolved_fg_instance_dir: Path | None = None
 
     if traj_pt is not None:
         bundle = torch.load(Path(traj_pt).resolve(), map_location="cpu", weights_only=False)
@@ -237,6 +241,14 @@ def load_stabilized_pose_data(
         sparse_obs = bundle.get("sparse_obs")
         if resolved_image_dir is None and bundle.get("image_dir"):
             resolved_image_dir = Path(bundle["image_dir"]).resolve()
+        if bundle.get("fg_mask_dir"):
+            cand = Path(bundle["fg_mask_dir"]).resolve()
+            if cand.is_dir():
+                resolved_fg_mask_dir = cand
+        if bundle.get("fg_instance_dir"):
+            cand = Path(bundle["fg_instance_dir"]).resolve()
+            if cand.is_dir():
+                resolved_fg_instance_dir = cand
     elif stable_traj_json is not None:
         payload = json.loads(Path(stable_traj_json).read_text(encoding="utf-8"))
         c2w_stable = np.asarray(payload["c2w"], dtype=np.float32)
@@ -313,6 +325,8 @@ def load_stabilized_pose_data(
         image_dir=resolved_image_dir,
         sparse_obs=sparse_obs,
         filled_missing_indices=filled_missing,
+        fg_mask_dir=resolved_fg_mask_dir,
+        fg_instance_dir=resolved_fg_instance_dir,
     )
 
 
@@ -1557,6 +1571,795 @@ def blend_warped_with_inpaint(
 
 # Backward-compatible alias
 blend_warped_with_diffusion = blend_warped_with_inpaint
+
+
+# ==============================================================================
+# Layered Foreground-Background Decoupled Stabilization Utilities
+# ==============================================================================
+
+
+def _resolve_fg_mask_file(mask_dir: Path, image_name: str) -> Path | None:
+    rel = Path(image_name)
+    for cand in (
+        mask_dir / f"{rel.stem}.png",
+        mask_dir / rel.name,
+        mask_dir / f"{image_name}.png",
+        mask_dir / f"mask_{rel.stem}.png",
+    ):
+        if cand.is_file():
+            return cand
+    return None
+
+
+def _resolve_fg_instance_file(inst_dir: Path, image_name: str) -> Path | None:
+    stem = Path(image_name).stem
+    for cand in (
+        inst_dir / f"{stem}.npy",
+        inst_dir / f"mask_{stem}.npy",
+    ):
+        if cand.is_file():
+            return cand
+    return None
+
+
+def load_foreground_masks(
+    fg_mask_dir: str | Path,
+    image_names: list[str],
+    dst_w: int,
+    dst_h: int,
+    *,
+    fg_instance_dir: str | Path | None = None,
+) -> tuple[torch.Tensor, np.ndarray | None]:
+    """Load aligned dynamic foreground binary masks `[N, 1, H, W]` (bool) and optional
+    continuous instance IDs `[N, H, W]` (uint16).
+
+    If any frame (e.g. a COLMAP-interpolated missing frame) lacks an exact mask file,
+    copies the temporally nearest available mask (or zeros if none exist).
+    """
+    import torch.nn.functional as F
+    from PIL import Image
+
+    mask_dir = Path(fg_mask_dir)
+    if not mask_dir.is_dir():
+        raise FileNotFoundError(f"Foreground mask directory does not exist: {mask_dir}")
+    inst_dir = Path(fg_instance_dir) if fg_instance_dir is not None else None
+    if inst_dir is not None and not inst_dir.is_dir():
+        inst_dir = None
+
+    n = len(image_names)
+    masks_list: list[np.ndarray | None] = [None] * n
+    inst_list: list[np.ndarray | None] = [None] * n
+    found_indices: list[int] = []
+    any_inst = False
+
+    for i, name in enumerate(image_names):
+        mp = _resolve_fg_mask_file(mask_dir, name)
+        if mp is not None:
+            with Image.open(mp) as im:
+                m_im = im.convert("L")
+                if m_im.size != (dst_w, dst_h):
+                    m_im = m_im.resize((dst_w, dst_h), Image.Resampling.NEAREST)
+                masks_list[i] = np.asarray(m_im, dtype=np.uint8) > 127
+            found_indices.append(i)
+
+        if inst_dir is not None:
+            ip = _resolve_fg_instance_file(inst_dir, name)
+            if ip is not None:
+                arr = np.load(ip)
+                if arr.ndim == 2:
+                    if arr.shape != (dst_h, dst_w):
+                        t = torch.from_numpy(arr.astype(np.float32)).view(1, 1, arr.shape[0], arr.shape[1])
+                        arr = (
+                            F.interpolate(t, size=(dst_h, dst_w), mode="nearest")[0, 0]
+                            .round()
+                            .clamp(0, 65535)
+                            .to(torch.int32)
+                            .numpy()
+                            .astype(np.uint16)
+                        )
+                    else:
+                        arr = np.clip(arr, 0, 65535).astype(np.uint16)
+                    inst_list[i] = arr
+                    any_inst = True
+
+    if not found_indices:
+        log.warning("No foreground mask files matched image_names in %s; using empty masks.", mask_dir)
+        return torch.zeros((n, 1, dst_h, dst_w), dtype=torch.bool), None
+
+    # Fill any missing frames from nearest available neighbor
+    missing_cnt = 0
+    for i in range(n):
+        if masks_list[i] is None:
+            nearest = min(found_indices, key=lambda idx: abs(idx - i))
+            masks_list[i] = masks_list[nearest].copy()  # type: ignore[union-attr]
+            if any_inst and inst_list[nearest] is not None:
+                inst_list[i] = inst_list[nearest].copy()  # type: ignore[union-attr]
+            missing_cnt += 1
+    if missing_cnt > 0:
+        log.info(
+            "Filled %d missing foreground mask frame(s) from temporally nearest mask.",
+            missing_cnt,
+        )
+
+    masks_np = np.stack([m for m in masks_list], axis=0)  # type: ignore[arg-type]
+    masks_t = torch.from_numpy(masks_np).unsqueeze(1).to(torch.bool)
+
+    if any_inst:
+        inst_filled: list[np.ndarray] = []
+        for i in range(n):
+            if inst_list[i] is not None:
+                inst_filled.append(inst_list[i])  # type: ignore[arg-type]
+            else:
+                inst_filled.append(masks_np[i].astype(np.uint16))
+        inst_np: np.ndarray | None = np.stack(inst_filled, axis=0)
+    else:
+        inst_np = None
+
+    return masks_t, inst_np
+
+
+def _morph_dilate_b1hw(mask_b1hw: torch.Tensor, radius: int) -> torch.Tensor:
+    """Fast circular/box morphological dilation on `[B, 1, H, W]` boolean mask."""
+    import torch.nn.functional as F
+
+    r = max(0, int(radius))
+    m_bool = mask_b1hw.bool()
+    if r == 0 or not bool(m_bool.any()):
+        return m_bool
+
+    if cv2 is not None and not m_bool.is_cuda:
+        size = 2 * r + 1
+        kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (size, size))
+        arr = m_bool[:, 0].numpy().astype(np.uint8)
+        out = np.empty_like(arr, dtype=bool)
+        for i in range(arr.shape[0]):
+            out[i] = cv2.dilate(arr[i], kernel, iterations=1) > 0 if arr[i].any() else False
+        return torch.from_numpy(out).unsqueeze(1)
+
+    if r <= 4 or m_bool.is_cuda:
+        yy, xx = torch.meshgrid(
+            torch.arange(-r, r + 1, dtype=torch.float32, device=m_bool.device),
+            torch.arange(-r, r + 1, dtype=torch.float32, device=m_bool.device),
+            indexing="ij",
+        )
+        disk = ((xx * xx + yy * yy) <= float(r * r) + 1e-6).to(torch.float32).view(1, 1, 2 * r + 1, 2 * r + 1)
+        m_f = m_bool.to(torch.float32)
+        return F.conv2d(F.pad(m_f, (r, r, r, r), mode="constant", value=0.0), disk) > 0.5
+
+    # Fast separable box approximation on CPU when OpenCV is absent & radius is large
+    m_f = m_bool.to(torch.float32)
+    return F.max_pool2d(m_f, kernel_size=2 * r + 1, stride=1, padding=r) > 0.5
+
+
+def _morph_erode_b1hw(mask_b1hw: torch.Tensor, radius: int) -> torch.Tensor:
+    r = max(0, int(radius))
+    m_bool = mask_b1hw.bool()
+    if r == 0 or not bool(m_bool.any()):
+        return m_bool
+    return ~_morph_dilate_b1hw(~m_bool, r)
+
+
+def build_bg_exclusion_and_shadow_masks(
+    fg_mask_b1hw: torch.Tensor,
+    *,
+    bg_dilate_px: int = 10,
+    shadow_extend_px: int = 16,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Build static-background exclusion mask and soft downward foot contact-shadow weight.
+
+    - `bg_exclude_b1hw` (`[B, 1, H, W]` bool): covers dilated foreground silhouette (removing
+      hair fringes, mixed motion-blur boundaries, and depth-ramp flying pixels) plus the
+      cast contact-shadow zone directly beneath the subject's feet so ProPainter recovers
+      clean unshadowed ground tiles.
+    - `shadow_weight_b1hw` (`[B, 1, H, W]` float32 in `[0, 1]`): smooth falloff weight in the
+      downward foot-contact strip (strictly outside `fg_mask_b1hw`), used during compositing
+      to transfer a grounded, ghost-free contact shadow beneath stabilized feet.
+    """
+    import torch.nn.functional as F
+
+    fg_bool = fg_mask_b1hw.bool()
+    b, _, h, w = fg_bool.shape
+    device = fg_bool.device
+
+    bg_exclude = _morph_dilate_b1hw(fg_bool, int(bg_dilate_px))
+    shadow_weight = torch.zeros((b, 1, h, w), dtype=torch.float32, device=device)
+
+    s_px = max(0, int(shadow_extend_px))
+    if s_px == 0 or not bool(fg_bool.any()):
+        return bg_exclude, shadow_weight
+
+    horiz_r = min(6, max(1, s_px // 3))
+    for i in range(b):
+        mi = fg_bool[i, 0]
+        if not bool(mi.any()):
+            continue
+        ys = torch.nonzero(mi.any(dim=1), as_tuple=False).squeeze(-1)
+        y_min = int(ys[0].item())
+        y_max = int(ys[-1].item())
+        # If the subject is cropped at the bottom frame border, feet are outside FOV.
+        if y_max >= h - 4:
+            continue
+
+        obj_h = y_max - y_min + 1
+        foot_band_h = max(10, int(round(0.15 * obj_h)))
+        y_foot_top = max(y_min, y_max - foot_band_h + 1)
+
+        foot_mask = torch.zeros((1, 1, h, w), dtype=torch.float32, device=device)
+        foot_mask[0, 0, y_foot_top : y_max + 1, :] = mi[y_foot_top : y_max + 1, :].float()
+
+        if horiz_r > 0:
+            foot_mask = F.max_pool2d(
+                foot_mask, kernel_size=(1, 2 * horiz_r + 1), stride=1, padding=(0, horiz_r)
+            )
+
+        # Project downward 1..s_px with smooth cosine falloff
+        sw = torch.zeros((h, w), dtype=torch.float32, device=device)
+        fm_hw = foot_mask[0, 0]
+        for dy in range(1, s_px + 1):
+            falloff = 0.5 * (1.0 + math.cos(math.pi * float(dy) / float(s_px + 1)))
+            if dy < h:
+                sw[dy:, :] = torch.maximum(sw[dy:, :], fm_hw[:-dy, :] * falloff)
+
+        # Soft horizontal smoothing of shadow band
+        k1d = _make_gaussian_kernel_1d(max(2, horiz_r), dtype=torch.float32, device=device)
+        kx = k1d.view(1, 1, 1, -1)
+        pad_x = k1d.numel() // 2
+        sw_sm = F.conv2d(
+            F.pad(sw.view(1, 1, h, w), (pad_x, pad_x, 0, 0), mode="replicate"), kx
+        )[0, 0]
+
+        # Shadow belongs strictly outside foreground body
+        sw_sm = torch.where(mi, torch.zeros_like(sw_sm), sw_sm).clamp(0.0, 1.0)
+        shadow_weight[i, 0] = sw_sm
+        bg_exclude[i, 0] = bg_exclude[i, 0] | (sw_sm > 0.15)
+
+    return bg_exclude, shadow_weight
+
+
+def refine_foreground_alpha_guided(
+    rgb_bchw: torch.Tensor,
+    fg_mask_b1hw: torch.Tensor,
+    *,
+    erode_px: int = 2,
+    dilate_px: int = 3,
+    guided_radius: int = 4,
+    guided_eps: float = 1e-4,
+    num_iters: int = 2,
+) -> torch.Tensor:
+    """Fast 2-pass Color Guided-Filter trimap matting inside the narrow SAM2 boundary band.
+
+    Builds a strict trimap (`def_fg = 1.0`, `def_bg = 0.0`, unknown ring = `0.5`) so
+    slight 1-3px SAM2 over/under-segmentation on hair strands does not bias the local
+    color regression. Iteratively solves the 3x3 local RGB linear model so alpha snaps
+    cleanly onto true high-contrast hair/clothing edges while smoothly anti-aliasing
+    low-contrast boundaries.
+    """
+    import torch.nn.functional as F
+
+    fg_bool = fg_mask_b1hw.bool()
+    if not bool(fg_bool.any()):
+        return torch.zeros_like(fg_mask_b1hw, dtype=torch.float32)
+
+    def_fg = _morph_erode_b1hw(fg_bool, int(erode_px))
+    def_bg = ~_morph_dilate_b1hw(fg_bool, int(dilate_px))
+
+    # Ensure the guided filter window always bridges both definite FG and definite BG
+    r = max(int(guided_radius), int(erode_px) + int(dilate_px), 2)
+    k = 2 * r + 1
+
+    def _box_mean(x: torch.Tensor) -> torch.Tensor:
+        return F.avg_pool2d(F.pad(x, (r, r, r, r), mode="replicate"), kernel_size=k, stride=1)
+
+    I = rgb_bchw.float().clamp(0.0, 1.0)
+    mean_I = _box_mean(I)
+    Ir, Ig, Ib = I[:, 0:1], I[:, 1:2], I[:, 2:3]
+    mr, mg, mb = mean_I[:, 0:1], mean_I[:, 1:2], mean_I[:, 2:3]
+
+    eps = float(guided_eps)
+    v_rr = _box_mean(Ir * Ir) - mr * mr + eps
+    v_rg = _box_mean(Ir * Ig) - mr * mg
+    v_rb = _box_mean(Ir * Ib) - mr * mb
+    v_gg = _box_mean(Ig * Ig) - mg * mg + eps
+    v_gb = _box_mean(Ig * Ib) - mg * mb
+    v_bb = _box_mean(Ib * Ib) - mb * mb + eps
+
+    # Analytic symmetric 3x3 inverse via cofactors (always SPD because +eps*I)
+    c_rr = v_gg * v_bb - v_gb * v_gb
+    c_rg = v_rb * v_gb - v_rg * v_bb
+    c_rb = v_rg * v_gb - v_rb * v_gg
+    c_gg = v_rr * v_bb - v_rb * v_rb
+    c_gb = v_rg * v_rb - v_rr * v_gb
+    c_bb = v_rr * v_gg - v_rg * v_rg
+    det = (v_rr * c_rr + v_rg * c_rg + v_rb * c_rb).clamp_min(1e-12)
+
+    # Neutral 0.5 trimap prior inside the unknown boundary ring (prevents SAM2 spill bias)
+    p = torch.full_like(fg_bool, 0.5, dtype=torch.float32)
+    p = torch.where(def_fg, torch.ones_like(p), p)
+    p = torch.where(def_bg, torch.zeros_like(p), p)
+
+    alpha = p
+    for _ in range(max(1, int(num_iters))):
+        mean_p = _box_mean(alpha)
+        mean_Ip = _box_mean(I * alpha)
+        cov_Ip = mean_Ip - mean_I * mean_p
+        cr, cg, cb = cov_Ip[:, 0:1], cov_Ip[:, 1:2], cov_Ip[:, 2:3]
+
+        ar = (c_rr * cr + c_rg * cg + c_rb * cb) / det
+        ag = (c_rg * cr + c_gg * cg + c_gb * cb) / det
+        ab = (c_rb * cr + c_gb * cg + c_bb * cb) / det
+        b_coef = mean_p - (ar * mr + ag * mg + ab * mb)
+
+        q = (
+            _box_mean(ar) * Ir + _box_mean(ag) * Ig + _box_mean(ab) * Ib + _box_mean(b_coef)
+        ).clamp(0.0, 1.0)
+        alpha = torch.where(def_fg, torch.ones_like(q), q)
+        alpha = torch.where(def_bg, torch.zeros_like(alpha), alpha)
+
+    return alpha
+
+
+def decontaminate_foreground_colors(
+    rgb_bchw: torch.Tensor,
+    alpha_b1hw: torch.Tensor,
+    *,
+    fg_thresh: float = 0.92,
+    grow_iters: int = 6,
+) -> torch.Tensor:
+    """Extrapolate pure foreground colors outward across semi-transparent edges.
+
+    Eliminates old-background color spill (e.g., bright sky bleeding onto dark hair edges)
+    AND prevents bicubic `grid_sample` from ringing background colors across the silhouette.
+    Definite foreground pixels (`alpha >= fg_thresh`) remain bit-exact identical to `rgb_bchw`.
+    """
+    import torch.nn.functional as F
+
+    rgb_f = rgb_bchw.float().clamp(0.0, 1.0)
+    alpha_f = alpha_b1hw.float().clamp(0.0, 1.0)
+    seed = alpha_f >= float(fg_thresh)
+    if not bool(seed.any()):
+        seed = alpha_f > 0.5
+        if not bool(seed.any()):
+            return rgb_f.clone()
+
+    device = rgb_f.device
+    k1d = torch.tensor([0.25, 0.5, 0.25], dtype=torch.float32, device=device)
+    k2d = (k1d[:, None] * k1d[None, :]).view(1, 1, 3, 3)
+    k2d_rgb = k2d.repeat(3, 1, 1, 1)
+
+    cur_rgb = rgb_f * seed.float()
+    cur_msk = seed.float()
+    for _ in range(max(1, int(grow_iters))):
+        num = F.conv2d(F.pad(cur_rgb * cur_msk, (1, 1, 1, 1), mode="replicate"), k2d_rgb, groups=3)
+        den = F.conv2d(F.pad(cur_msk, (1, 1, 1, 1), mode="replicate"), k2d)
+        can_fill = (cur_msk < 0.5) & (den > 1e-4)
+        if not bool(can_fill.any()):
+            break
+        grown = (num / den.clamp_min(1e-4)).clamp(0.0, 1.0)
+        cur_rgb = torch.where(can_fill.expand_as(cur_rgb), grown, cur_rgb)
+        cur_msk = torch.where(can_fill, torch.ones_like(cur_msk), cur_msk)
+
+    # Smooth transition between raw RGB (alpha >= fg_thresh) and pure foreground estimate
+    # (alpha <= 0.5), keeping definite foreground 100% untouched.
+    span = max(float(fg_thresh) - 0.5, 0.1)
+    beta = ((alpha_f - 0.5) / span).clamp(0.0, 1.0)
+    has_extrap = cur_msk > 0.5
+    fg_clean = torch.where(
+        has_extrap.expand_as(rgb_f),
+        beta * rgb_f + (1.0 - beta) * cur_rgb,
+        rgb_f,
+    )
+    return torch.where(seed.expand_as(rgb_f), rgb_f, fg_clean).clamp(0.0, 1.0)
+
+
+def estimate_smoothed_foreground_depths(
+    depths_n1hw: torch.Tensor,
+    fg_mask_n1hw: torch.Tensor,
+    *,
+    instance_ids_nhw: np.ndarray | None = None,
+    erode_px: int = 3,
+    smooth_window: int = 15,
+    fallback_depth: float = 5.0,
+) -> tuple[dict[int, np.ndarray], dict[str, Any]]:
+    """Estimate temporally-smoothed per-instance anchor depth `d_k(t)` for planar foreground warp.
+
+    Uses the median aligned depth inside the eroded lower-65% torso/foot region of each
+    tracked person so feet remain locked to the stabilized ground without per-pixel depth wobble.
+    """
+    import torch.nn.functional as F
+
+    n = int(depths_n1hw.shape[0])
+    d_h, d_w = int(depths_n1hw.shape[-2]), int(depths_n1hw.shape[-1])
+    m_h, m_w = int(fg_mask_n1hw.shape[-2]), int(fg_mask_n1hw.shape[-1])
+
+    if instance_ids_nhw is not None:
+        unique_ids = [int(v) for v in np.unique(instance_ids_nhw) if int(v) > 0]
+    else:
+        unique_ids = [1] if bool(fg_mask_n1hw.any()) else []
+
+    if not unique_ids:
+        return {}, {"num_instances": 0, "instances": {}}
+
+    inst_depths: dict[int, np.ndarray] = {}
+    inst_stats: dict[str, Any] = {}
+
+    for oid in unique_ids:
+        raw_d = np.full(n, np.nan, dtype=np.float64)
+        for t in range(n):
+            if instance_ids_nhw is not None:
+                m_hw = torch.from_numpy(instance_ids_nhw[t] == oid)
+            else:
+                m_hw = fg_mask_n1hw[t, 0].bool().cpu()
+            if not bool(m_hw.any()):
+                continue
+
+            if (m_h, m_w) != (d_h, d_w):
+                m_d = (
+                    F.interpolate(
+                        m_hw.float().view(1, 1, m_h, m_w), size=(d_h, d_w), mode="nearest"
+                    )[0, 0]
+                    > 0.5
+                )
+            else:
+                m_d = m_hw
+
+            if not bool(m_d.any()):
+                continue
+
+            m_er = _morph_erode_b1hw(m_d.view(1, 1, d_h, d_w), erode_px)[0, 0]
+            if int(m_er.sum().item()) >= 16:
+                m_use = m_er
+            else:
+                m_use = m_d
+
+            # Prefer lower 65% (torso + legs + feet) to anchor foot-ground contact accurately
+            ys = torch.nonzero(m_use.any(dim=1), as_tuple=False).squeeze(-1)
+            if ys.numel() > 0:
+                y0, y1 = int(ys[0].item()), int(ys[-1].item())
+                y_cut = y0 + int(round(0.35 * (y1 - y0)))
+                m_low = m_use.clone()
+                m_low[:y_cut, :] = False
+                if int(m_low.sum().item()) >= 16:
+                    m_use = m_low
+
+            dep_t = depths_n1hw[t, 0].detach().cpu().float()
+            vals = dep_t[m_use]
+            vals = vals[torch.isfinite(vals) & (vals > 0.05)]
+            if vals.numel() > 0:
+                raw_d[t] = float(torch.median(vals).item())
+
+        valid_idx = np.flatnonzero(np.isfinite(raw_d))
+        if valid_idx.size == 0:
+            filled = np.full(n, float(fallback_depth), dtype=np.float64)
+        else:
+            filled = np.interp(np.arange(n, dtype=np.float64), valid_idx.astype(np.float64), raw_d[valid_idx])
+
+        smoothed = _smooth_1d_reflect(filled, int(smooth_window)).astype(np.float32)
+        smoothed = np.maximum(smoothed, 0.3)
+        inst_depths[oid] = smoothed
+        inst_stats[str(oid)] = {
+            "visible_frames": int(valid_idx.size),
+            "depth_min": float(smoothed.min()),
+            "depth_median": float(np.median(smoothed)),
+            "depth_max": float(smoothed.max()),
+        }
+
+    return inst_depths, {"num_instances": len(unique_ids), "instances": inst_stats}
+
+
+def compute_planar_billboard_homography(
+    pose_s: torch.Tensor,
+    pose_t: torch.Tensor,
+    intrinsic_s: torch.Tensor,
+    intrinsic_t: torch.Tensor | None = None,
+    *,
+    plane_depth: torch.Tensor | float | None = None,
+    crop_box_xyxy: tuple[int, int, int, int] | list[int] | None = None,
+    out_size_hw: tuple[int, int] | None = None,
+) -> torch.Tensor:
+    """Compute exact backward planar billboard homography `H_{target->src}` `[B, 3, 3]` (float64).
+
+    Models a rigid fronto-parallel foreground plane at depth `d = plane_depth` in the source
+    camera frame (`n_s = [0, 0, 1]^T`):
+        T_{s->t} = pose_t @ inv(pose_s) = [R_rel | t_rel]
+        M_{s->t} = R_rel + (t_rel @ [0, 0, 1]) / d
+        H_{s->t} = K_t @ M_{s->t} @ inv(K_s)
+        H_{t->s} = inv(H_{s->t})
+
+    - When `plane_depth is None` (or `t_rel == 0`), reduces identically to pure-rotation
+      homography `K_s @ R_{t->s} @ inv(K_t)`.
+    - When `crop_box_xyxy` and `out_size_hw` are supplied (matching `center_crop_and_resize_video`),
+      composes the exact crop-to-uncrop affine mapping so foreground sampling happens in ONE
+      single bicubic pass with zero double-resampling blur and 0.0px registration error.
+    """
+    if intrinsic_t is None:
+        intrinsic_t = intrinsic_s
+
+    ps_d = pose_s.to(dtype=torch.float64)
+    pt_d = pose_t.to(dtype=torch.float64)
+    ks_d = intrinsic_s.to(dtype=torch.float64)
+    kt_d = intrinsic_t.to(dtype=torch.float64)
+    b = ps_d.shape[0]
+    device = ps_d.device
+
+    T_s2t = torch.bmm(pt_d, torch.linalg.inv(ps_d))
+    R_rel = T_s2t[:, :3, :3]
+    t_rel = T_s2t[:, :3, 3]  # [B, 3]
+
+    if plane_depth is not None:
+        if isinstance(plane_depth, (int, float)):
+            d_t = torch.full((b,), float(plane_depth), dtype=torch.float64, device=device)
+        else:
+            d_t = plane_depth.to(device=device, dtype=torch.float64).reshape(b)
+        # Keep plane safely in front of target camera even under noisy depth estimates
+        t_norm = torch.linalg.norm(t_rel, dim=-1)
+        d_safe = torch.maximum(d_t, torch.maximum(torch.full_like(t_norm, 0.3), 3.0 * t_norm))
+        n_s = torch.tensor([0.0, 0.0, 1.0], dtype=torch.float64, device=device).view(1, 1, 3)
+        M_s2t = R_rel + (t_rel.unsqueeze(-1) * n_s) / d_safe.view(b, 1, 1)
+    else:
+        M_s2t = R_rel
+
+    H_s2t = torch.bmm(torch.bmm(kt_d, M_s2t), torch.linalg.inv(ks_d))
+    H_t2s = torch.linalg.inv(H_s2t)
+
+    if crop_box_xyxy is not None and out_size_hw is not None:
+        x0, y0, x1, y1 = [float(v) for v in crop_box_xyxy]
+        h_out, w_out = float(out_size_hw[0]), float(out_size_hw[1])
+        sx = (x1 - x0) / max(w_out, 1.0)
+        sy = (y1 - y0) / max(h_out, 1.0)
+        bx = x0 + 0.5 * sx - 0.5
+        by = y0 + 0.5 * sy - 0.5
+        C = torch.tensor(
+            [[sx, 0.0, bx], [0.0, sy, by], [0.0, 0.0, 1.0]],
+            dtype=torch.float64,
+            device=device,
+        ).unsqueeze(0).expand(b, 3, 3)
+        H_t2s = torch.bmm(H_t2s, C)
+
+    return H_t2s
+
+
+def _sample_with_homography(
+    src_bchw: torch.Tensor,
+    H_t2s_b33: torch.Tensor,
+    *,
+    mode: str = "bicubic",
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Sample `[B, C, H, W]` using backward homography `H_t2s` `[B, 3, 3]`."""
+    import torch.nn.functional as F
+
+    b, _, h, w = src_bchw.shape
+    device = src_bchw.device
+    dtype = src_bchw.dtype
+
+    xs = torch.arange(w, device=device, dtype=torch.float64)
+    ys = torch.arange(h, device=device, dtype=torch.float64)
+    yy, xx = torch.meshgrid(ys, xs, indexing="ij")
+    p_tgt = torch.stack([xx, yy, torch.ones_like(xx)], dim=-1)  # [H, W, 3]
+
+    p_src = torch.einsum("bij,hwj->bhwi", H_t2s_b33.to(device=device, dtype=torch.float64), p_tgt)
+    w_h = p_src[..., 2]
+    in_front = w_h > 1e-6
+    w_safe = torch.where(in_front, w_h, torch.ones_like(w_h))
+    u_s = p_src[..., 0] / w_safe
+    v_s = p_src[..., 1] / w_safe
+
+    valid_bool = (
+        in_front
+        & (u_s >= 0.0)
+        & (u_s <= float(w - 1))
+        & (v_s >= 0.0)
+        & (v_s <= float(h - 1))
+    )
+
+    grid_x = (2.0 * u_s / max(float(w - 1), 1.0) - 1.0).to(dtype=dtype)
+    grid_y = (2.0 * v_s / max(float(h - 1), 1.0) - 1.0).to(dtype=dtype)
+    grid = torch.stack([grid_x, grid_y], dim=-1)
+
+    warped = F.grid_sample(
+        src_bchw,
+        grid,
+        mode=mode,
+        padding_mode="border" if mode == "bicubic" else "zeros",
+        align_corners=True,
+    )
+    return warped, valid_bool.unsqueeze(1)
+
+
+def warp_and_composite_foreground_layer(
+    bg_clean_hi: torch.Tensor,
+    src_frames_u8: torch.Tensor,
+    fg_mask_n1hw: torch.Tensor,
+    pose_s_n44: torch.Tensor,
+    pose_t_n44: torch.Tensor,
+    K_n33: torch.Tensor,
+    *,
+    inst_depths: dict[int, np.ndarray] | None = None,
+    instance_ids_nhw: np.ndarray | None = None,
+    bg_valid_raw_n1hw: torch.Tensor | None = None,
+    bg_wdepth_n1hw: torch.Tensor | None = None,
+    crop_box_xyxy: tuple[int, int, int, int] | list[int] | None = None,
+    shadow_extend_px: int = 16,
+    matte_radius: int = 4,
+    occl_depth_margin: float = 0.25,
+    device: str | torch.device = "cpu",
+) -> tuple[torch.Tensor, dict[str, Any]]:
+    """Warp dynamic foregrounds rigidly (planar billboard homography + bicubic sampling),
+    refine hair/edge alpha via Color Guided Filter + foreground color decontamination,
+    preserve grounded foot contact shadows, respect closer static occluders, and composite
+    back-to-front onto the clean stabilized static background `bg_clean_hi`.
+
+    Args:
+        bg_clean_hi: `[3, N, H, W]` uint8 or float32 clean stabilized static background.
+        src_frames_u8: `[N, 3, H, W]` uint8 original aligned source frames.
+        fg_mask_n1hw: `[N, 1, H, W]` bool binary foreground masks.
+        pose_s_n44: `[N, 4, 4]` source w2c matrices.
+        pose_t_n44: `[N, 4, 4]` target stabilized w2c matrices.
+        K_n33: `[N, 3, 3]` camera intrinsics scaled to `(W, H)`.
+
+    Returns:
+        `(composited_u8 [3, N, H, W] uint8, diagnostics dict)`
+    """
+    import torch.nn.functional as F
+
+    if bg_clean_hi.ndim != 4 or bg_clean_hi.shape[0] != 3:
+        raise ValueError(f"Expected bg_clean_hi [3,N,H,W], got {tuple(bg_clean_hi.shape)}")
+    _, n_frames, h, w = bg_clean_hi.shape
+    bg_is_u8 = bg_clean_hi.dtype == torch.uint8
+    dev = torch.device(device)
+
+    out_u8 = torch.empty((3, n_frames, h, w), dtype=torch.uint8)
+    frames_composited = 0
+    total_fg_px = 0
+    total_occl_px = 0
+    shadow_frames = 0
+
+    luma_w = torch.tensor([0.299, 0.587, 0.114], dtype=torch.float32, device=dev).view(1, 3, 1, 1)
+
+    for i in range(n_frames):
+        bg_i = bg_clean_hi[:, i].to(device=dev, dtype=torch.float32).unsqueeze(0)
+        if bg_is_u8:
+            bg_i = bg_i / 255.0
+
+        fg_any_i = fg_mask_n1hw[i : i + 1].to(device=dev, dtype=torch.bool)
+        if not bool(fg_any_i.any()):
+            out_u8[:, i] = (bg_i[0].clamp(0.0, 1.0) * 255.0 + 0.5).to(torch.uint8).cpu()
+            continue
+
+        frames_composited += 1
+        src_i = src_frames_u8[i : i + 1].to(device=dev, dtype=torch.float32) / 255.0
+        ps_i = pose_s_n44[i : i + 1].to(device=dev)
+        pt_i = pose_t_n44[i : i + 1].to(device=dev)
+        k_i = K_n33[i : i + 1].to(device=dev)
+
+        # Collect per-instance masks for this frame and sort back-to-front (largest depth first)
+        inst_entries: list[tuple[int, torch.Tensor, float | None]] = []
+        if instance_ids_nhw is not None:
+            ids_i = instance_ids_nhw[i]
+            present_ids = [int(v) for v in np.unique(ids_i) if int(v) > 0]
+            for oid in present_ids:
+                m_k = torch.from_numpy(ids_i == oid).to(device=dev).view(1, 1, h, w)
+                d_k = (
+                    float(inst_depths[oid][i])
+                    if (inst_depths is not None and oid in inst_depths)
+                    else None
+                )
+                inst_entries.append((oid, m_k, d_k))
+        else:
+            d_1 = (
+                float(inst_depths[1][i])
+                if (inst_depths is not None and 1 in inst_depths)
+                else None
+            )
+            inst_entries.append((1, fg_any_i, d_1))
+
+        inst_entries.sort(key=lambda item: item[2] if item[2] is not None else 1e9, reverse=True)
+
+        # Optional static-background depth for static-in-front-of-dynamic occlusion gating
+        bg_val_i: torch.Tensor | None = None
+        bg_dep_i: torch.Tensor | None = None
+        if (
+            bg_valid_raw_n1hw is not None
+            and bg_wdepth_n1hw is not None
+            and float(occl_depth_margin) > 0.0
+        ):
+            bg_val_i = bg_valid_raw_n1hw[i : i + 1].to(device=dev, dtype=torch.float32) > 0.5
+            bg_dep_i = bg_wdepth_n1hw[i : i + 1].to(device=dev, dtype=torch.float32)
+
+        T_s2t = torch.bmm(pt_i.double(), torch.linalg.inv(ps_i.double()))
+        R_rel = T_s2t[0, :3, :3]
+        t_rel = T_s2t[0, :3, 3]
+
+        comp = bg_i
+        frame_had_shadow = False
+
+        for _, m_k, d_k in inst_entries:
+            # 1. Edge-aware RGB guided-filter soft alpha matting
+            alpha_src = refine_foreground_alpha_guided(
+                src_i,
+                m_k,
+                erode_px=2,
+                dilate_px=3,
+                guided_radius=int(matte_radius),
+                guided_eps=1e-4,
+            )
+            # 2. Foreground color decontamination & boundary extrapolation for ringing-free bicubic warp
+            fg_clean = decontaminate_foreground_colors(
+                src_i, alpha_src, fg_thresh=0.92, grow_iters=6
+            )
+
+            # 3. Exact 6DoF planar billboard homography (with optional crop_ratio folded in)
+            H_t2s = compute_planar_billboard_homography(
+                ps_i,
+                pt_i,
+                k_i,
+                plane_depth=d_k,
+                crop_box_xyxy=crop_box_xyxy,
+                out_size_hw=(h, w),
+            )
+
+            # 4. Single-pass bicubic RGB warp + bilinear alpha warp
+            fg_w, fov_ok = _sample_with_homography(fg_clean, H_t2s, mode="bicubic")
+            fg_w = fg_w.clamp(0.0, 1.0)
+            alpha_w, _ = _sample_with_homography(alpha_src, H_t2s, mode="bilinear")
+            alpha_w = torch.where(fov_ok, alpha_w.clamp(0.0, 1.0), torch.zeros_like(alpha_w))
+
+            # 5. Soft foot contact-shadow transfer (darken clean ground smoothly under stabilized shoes)
+            if int(shadow_extend_px) > 0:
+                _, shadow_src = build_bg_exclusion_and_shadow_masks(
+                    m_k, bg_dilate_px=0, shadow_extend_px=int(shadow_extend_px)
+                )
+                if bool((shadow_src > 0.02).any()):
+                    frame_had_shadow = True
+                    src_w_raw, _ = _sample_with_homography(src_i, H_t2s, mode="bilinear")
+                    sw_w, _ = _sample_with_homography(shadow_src, H_t2s, mode="bilinear")
+                    sw_w = torch.where(fov_ok, sw_w.clamp(0.0, 1.0), torch.zeros_like(sw_w))
+                    y_src = (src_w_raw.clamp(0.0, 1.0) * luma_w).sum(dim=1, keepdim=True)
+                    y_bg = (comp * luma_w).sum(dim=1, keepdim=True)
+                    # Only darken where original ground shadow is darker than clean background
+                    ratio = (y_src / y_bg.clamp_min(0.05)).clamp(0.55, 1.0)
+                    darken = 1.0 - 0.75 * sw_w * (1.0 - alpha_w) * (1.0 - ratio)
+                    comp = (comp * darken).clamp(0.0, 1.0)
+
+            # 6. Static-in-front-of-dynamic occlusion gating (e.g. close lamppost in front of person)
+            if bg_val_i is not None and bg_dep_i is not None and d_k is not None:
+                d_k_t = float((R_rel[2, 2] * float(d_k) + t_rel[2]).item())
+                if d_k_t > 0.2:
+                    static_closer = (
+                        bg_val_i
+                        & (bg_dep_i > 0.05)
+                        & (bg_dep_i < d_k_t * (1.0 - float(occl_depth_margin)))
+                        & (alpha_w > 0.05)
+                    )
+                    if bool(static_closer.any()):
+                        # 3x3 morphological opening ignores isolated 1px depth-noise specks
+                        sc_f = static_closer.float()
+                        sc_er = 1.0 - F.max_pool2d(1.0 - sc_f, kernel_size=3, stride=1, padding=1)
+                        sc_open = F.max_pool2d(sc_er, kernel_size=3, stride=1, padding=1)
+                        total_occl_px += int((sc_open > 0.5).sum().item())
+                        sc_soft = F.avg_pool2d(
+                            F.pad(sc_open, (1, 1, 1, 1), mode="replicate"), kernel_size=3, stride=1
+                        )
+                        alpha_w = alpha_w * (1.0 - sc_soft)
+
+            total_fg_px += int((alpha_w > 0.5).sum().item())
+            comp = (alpha_w * fg_w + (1.0 - alpha_w) * comp).clamp(0.0, 1.0)
+
+        if frame_had_shadow:
+            shadow_frames += 1
+        out_u8[:, i] = (comp[0] * 255.0 + 0.5).to(torch.uint8).cpu()
+
+    stats = {
+        "frames_total": n_frames,
+        "frames_with_foreground": frames_composited,
+        "frames_with_contact_shadow": shadow_frames,
+        "mean_composited_fg_ratio": float(total_fg_px) / float(max(1, n_frames * h * w)),
+        "static_occluder_gated_pixels": int(total_occl_px),
+        "matte_radius": int(matte_radius),
+        "shadow_extend_px": int(shadow_extend_px),
+        "occl_depth_margin": float(occl_depth_margin),
+        "crop_box_xyxy": list(crop_box_xyxy) if crop_box_xyxy is not None else None,
+    }
+    return out_u8, stats
 
 
 def probe_video_fps(video_path: str | Path) -> float | None:
