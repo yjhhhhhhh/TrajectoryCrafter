@@ -102,9 +102,9 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument(
         "--sfm_backend",
         type=str,
-        default="glomap",
+        default="colmap-global",
         choices=["auto", "colmap", "glomap", "colmap-global"],
-        help="SfM backend: glomap (default), auto (glomap if installed else colmap), colmap, or colmap-global.",
+        help="SfM backend: colmap-global (default, COLMAP built-in GLOMAP), auto, colmap, or standalone glomap.",
     )
     p.add_argument("--camera_model", type=str, default="SIMPLE_RADIAL", help="COLMAP camera model.")
     p.add_argument("--multi_camera", action="store_true", help="Do not share intrinsics across frames.")

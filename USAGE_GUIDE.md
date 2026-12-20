@@ -174,7 +174,7 @@ CUDA_VISIBLE_DEVICES=0 python inference.py \
 | `--propainter-fp32` | 关闭（默认 `--fp16`） | 关闭 ProPainter 的 `--fp16` 半精度推理 |
 | `--config` | `configs/pspline_global.yaml` | 轨迹去抖算法配置文件（详见下文“三、4 套轨迹去抖配置文件怎么选”） |
 | `--stab-type` | `6dof` | 防抖自由度：`6dof`（旋转+平移全防抖，需深度尺度对齐）；`rotation_only`（纯旋转防抖，免深度尺度依赖，最稳妥的兜底选项） |
-| `--sfm-backend` | `glomap` | 位姿估计后端：默认 `glomap`（高速全局建图）；可选 `auto` / `colmap` / `colmap-global` |
+| `--sfm-backend` | `colmap-global` | 位姿估计后端：默认 `colmap-global`（COLMAP 内置新版 GLOMAP，数据库版本完全一致）；可选 `glomap`（独立版，自动同目录配对） / `colmap` / `auto` |
 | `--fg-prompt` | `"person"` | Grounded-SAM-2 动态前景提示词（自动转为小写句点分隔格式如 `"person."`；多类别如 `"person. car."`） |
 | `--no-fg-decouple` | 关闭（默认开启） | 关闭 Grounded-SAM-2 前背景分离与分层合成，回退至单层 6-DoF 防抖 |
 | `--gsam2-root` | ProPainter 同级 `Grounded-SAM-2` | Grounded-SAM-2 仓库根目录（含 `sam2/` 与 `checkpoints/`） |

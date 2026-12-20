@@ -55,7 +55,7 @@ GLOMAP_BIN_DIR=""
 GPU_ID="${CUDA_VISIBLE_DEVICES:-0}"
 CONFIG_PATH="${SCRIPT_DIR}/configs/pspline_global.yaml"
 STAB_TYPE="6dof"              # "6dof" or "rotation_only"
-SFM_BACKEND="glomap"          # "glomap" (default), "auto", "colmap", or "colmap-global"
+SFM_BACKEND="colmap-global"   # "colmap-global" (default, built-in GLOMAP), "glomap", "colmap", or "auto"
 FG_DECOUPLE="true"            # true = Grounded-SAM-2 FG/BG split + masked SfM + layered stabilization
 FG_PROMPT="person"            # Grounded-SAM-2 text prompt (default: "person")
 GSAM2_STEP="20"
@@ -143,7 +143,7 @@ Options:
   --render-only                   Run trajectory + DepthCrafter + point-cloud warp only (fast preview)
   --stab-type <mode>              6dof (default) or rotation_only
   --config <yaml>                 Trajectory config YAML (default: configs/pspline_global.yaml)
-  --sfm-backend <backend>         glomap (default) | auto | colmap | colmap-global
+  --sfm-backend <backend>         colmap-global (default, COLMAP built-in GLOMAP) | glomap | colmap | auto
   --fg-prompt <text>              Grounded-SAM-2 dynamic foreground prompt (default: "person")
   --no-fg-decouple                Disable Grounded-SAM-2 FG/BG decoupling (single-layer stabilization)
   --gsam2-root <dir>              Grounded-SAM-2 repo root (default: sibling Grounded-SAM-2 beside ProPainter)
@@ -356,6 +356,25 @@ if [[ -n "${GLOMAP_BIN_DIR}" && -d "${GLOMAP_BIN_DIR}" ]]; then
     export PATH="${PATH}:${GLOMAP_BIN_DIR}"
 fi
 
+# When standalone `glomap` is explicitly requested, prefer a bin directory that contains BOTH
+# `colmap` and `glomap` together so their SQLite database schemas are guaranteed compatible.
+if [[ -z "${SPARSE_DIR}" && -z "${EXTERNAL_TRAJ_PT}" && "${SFM_BACKEND}" == "glomap" && -z "${TRAJ_STAB_COLMAP_BIN_DIR:-}" && -z "${TRAJ_STAB_GLOMAP_BIN_DIR:-}" ]]; then
+    for base in "${CONDA_ENV_SEARCH_ROOT}" "${HOME}/miniconda3/envs" "${HOME}/anaconda3/envs" "/opt/conda/envs"; do
+        [[ -d "${base}" ]] || continue
+        while IFS= read -r gbin; do
+            [[ -n "${gbin}" ]] || continue
+            gdir="$(dirname "${gbin}")"
+            if [[ -x "${gdir}/colmap" ]]; then
+                echo "[INFO] Auto-detected co-located COLMAP+GLOMAP at: ${gdir}"
+                export TRAJ_STAB_COLMAP_BIN_DIR="${gdir}"
+                export TRAJ_STAB_GLOMAP_BIN_DIR="${gdir}"
+                export PATH="${PATH}:${gdir}"
+                break 2
+            fi
+        done < <(find "${base}" -maxdepth 3 -path "*/bin/glomap" -type f 2>/dev/null || true)
+    done
+fi
+
 if [[ -z "${SPARSE_DIR}" && -z "${EXTERNAL_TRAJ_PT}" && -z "${TRAJ_STAB_COLMAP_BIN_DIR:-}" ]] && ! command -v colmap >/dev/null 2>&1; then
     FOUND_COLMAP=""
     if [[ -d "${CONDA_ENV_SEARCH_ROOT}" ]]; then
@@ -383,7 +402,7 @@ if [[ -z "${SPARSE_DIR}" && -z "${EXTERNAL_TRAJ_PT}" && -z "${TRAJ_STAB_COLMAP_B
     fi
 fi
 
-if [[ -z "${SPARSE_DIR}" && -z "${EXTERNAL_TRAJ_PT}" && ( "${SFM_BACKEND}" == "glomap" || "${SFM_BACKEND}" == "auto" ) && -z "${TRAJ_STAB_GLOMAP_BIN_DIR:-}" ]] && ! command -v glomap >/dev/null 2>&1; then
+if [[ -z "${SPARSE_DIR}" && -z "${EXTERNAL_TRAJ_PT}" && "${SFM_BACKEND}" == "glomap" && -z "${TRAJ_STAB_GLOMAP_BIN_DIR:-}" ]] && ! command -v glomap >/dev/null 2>&1; then
     FOUND_GLOMAP=""
     if [[ -d "${CONDA_ENV_SEARCH_ROOT}" ]]; then
         FOUND_GLOMAP="$(find "${CONDA_ENV_SEARCH_ROOT}" -maxdepth 3 -path "*/bin/glomap" -type f 2>/dev/null | head -n 1 || true)"
@@ -401,9 +420,9 @@ if [[ -z "${SPARSE_DIR}" && -z "${EXTERNAL_TRAJ_PT}" && ( "${SFM_BACKEND}" == "g
         echo "[INFO] Auto-detected isolated GLOMAP at: ${FOUND_GLOMAP}"
         export TRAJ_STAB_GLOMAP_BIN_DIR="${FOUND_GDIR}"
         export PATH="${PATH}:${FOUND_GDIR}"
-    elif [[ "${SFM_BACKEND}" == "glomap" ]]; then
+    else
         echo "[ERROR] 'glomap' not found in PATH or under ${CONDA_ENV_SEARCH_ROOT}." >&2
-        echo "        Pass --glomap-bin <dir>, install glomap, or fall back via --sfm-backend colmap-global." >&2
+        echo "        Pass --glomap-bin <dir>, or use COLMAP's built-in global mapper via --sfm-backend colmap-global." >&2
         exit 1
     fi
 fi

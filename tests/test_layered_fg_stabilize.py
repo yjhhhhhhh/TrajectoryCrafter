@@ -455,7 +455,7 @@ class TestLayeredFGStabilize(unittest.TestCase):
         raw = sh_path.read_bytes()
         self.assertNotIn(b"\r", raw, "run_stabilize_server.sh must use pure Unix LF line endings!")
         sh_text = raw.decode("utf-8")
-        self.assertIn('SFM_BACKEND="glomap"', sh_text)
+        self.assertIn('SFM_BACKEND="colmap-global"', sh_text)
         self.assertIn('FG_PROMPT="person"', sh_text)
         self.assertIn('FG_DECOUPLE="true"', sh_text)
 
@@ -489,7 +489,7 @@ class TestLayeredFGStabilize(unittest.TestCase):
         import stabilize_trajectory as st
 
         st_args = st.build_parser().parse_args(["--out_dir", "tmp"])
-        self.assertEqual(st_args.sfm_backend, "glomap")
+        self.assertEqual(st_args.sfm_backend, "colmap-global")
         self.assertEqual(st_args.gsam2_prompt, "person")
         self.assertEqual(st_args.colmap_mask_dilate_px, 8)
 

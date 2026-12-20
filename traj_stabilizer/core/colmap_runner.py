@@ -195,7 +195,7 @@ def run_colmap_sfm(
     use_gpu: bool = True,
     matcher: str = "sequential",
     sequential_overlap: int = 30,
-    sfm_backend: str = "glomap",
+    sfm_backend: str = "colmap-global",
     overwrite: bool = True,
     convert_to_txt: bool = False,
     undistort: bool = True,
@@ -230,7 +230,13 @@ def run_colmap_sfm(
     glomap_bin = _resolve_executable("glomap")
     backend = sfm_backend.lower()
     if backend == "auto":
-        backend = "glomap" if glomap_bin is not None else "colmap"
+        colmap_help = _help_text([colmap_bin, "-h"])
+        if "global_mapper" in colmap_help:
+            backend = "colmap-global"
+        elif glomap_bin is not None and Path(glomap_bin).parent == Path(colmap_bin).parent:
+            backend = "glomap"
+        else:
+            backend = "colmap"
         log.info("Auto-selected SfM backend: %s", backend)
     if backend not in {"colmap", "glomap", "colmap-global"}:
         raise ValueError(
@@ -242,6 +248,15 @@ def run_colmap_sfm(
             "Install glomap (or pass --glomap-bin <dir>), or fall back via "
             "--sfm-backend colmap-global or --sfm-backend colmap."
         )
+    if backend == "glomap" and glomap_bin is not None:
+        if Path(glomap_bin).resolve().parent != Path(colmap_bin).resolve().parent:
+            log.warning(
+                "colmap (%s) and glomap (%s) come from different directories; "
+                "if SQLite schema mismatches occur, use --sfm_backend colmap-global "
+                "or pin both binaries to the same conda env.",
+                colmap_bin,
+                glomap_bin,
+            )
 
     matcher = matcher.lower()
     if matcher not in {"sequential", "exhaustive"}:
