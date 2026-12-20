@@ -150,6 +150,12 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--gsam2_checkpoint", type=str, default=None, help="Optional explicit SAM2 checkpoint path.")
     p.add_argument("--gsam2_config", type=str, default=None, help="Optional explicit SAM2 Hydra config path.")
     p.add_argument(
+        "--gsam2_ckpt_dir",
+        type=str,
+        default=None,
+        help="Optional external checkpoint directory containing SAM2 .pt and/or GroundingDINO weights.",
+    )
+    p.add_argument(
         "--gsam2_grounding_model_id",
         type=str,
         default="IDEA-Research/grounding-dino-tiny",
@@ -248,6 +254,7 @@ def main() -> None:
             custom_runner=args.gsam2_runner,
             sam2_checkpoint=args.gsam2_checkpoint,
             sam2_config=args.gsam2_config,
+            ckpt_dir=args.gsam2_ckpt_dir,
             grounding_model_id=args.gsam2_grounding_model_id,
             step=int(args.gsam2_step),
             box_threshold=float(args.gsam2_box_threshold),

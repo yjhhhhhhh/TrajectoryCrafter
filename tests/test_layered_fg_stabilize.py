@@ -28,6 +28,7 @@ from models.grounded_sam2_runner import (
     undistort_masks_with_colmap,
 )
 from models.grounded_sam2_worker import (
+    discover_local_grounding_dino_hf_dir,
     discover_sam2_checkpoint_and_config,
     normalize_gdino_prompt,
 )
@@ -115,6 +116,26 @@ class TestLayeredFGStabilize(unittest.TestCase):
         ckpt2, cfg2 = discover_sam2_checkpoint_and_config(fake_root)
         self.assertEqual(ckpt2.name, "sam2.1_hiera_large.pt")
         self.assertEqual(cfg2, "configs/sam2.1/sam2.1_hiera_l.yaml")
+
+        # External shared checkpoints/Grounded-SAM-2 directory auto-discovery (SAM2 + HF GroundingDINO)
+        ext_ckpt_dir = self.tmp_dir / "shared_ckpts" / "Grounded-SAM-2"
+        gdino_dir = ext_ckpt_dir / "grounding-dino-tiny"
+        gdino_dir.mkdir(parents=True)
+        (ext_ckpt_dir / "sam2.1_hiera_base_plus.pt").write_bytes(b"base_plus")
+        (gdino_dir / "config.json").write_text("{}", encoding="utf-8")
+        (gdino_dir / "model.safetensors").write_bytes(b"weights")
+
+        empty_root = self.tmp_dir / "Empty-Grounded-SAM-2"
+        empty_root.mkdir()
+        ckpt3, cfg3 = discover_sam2_checkpoint_and_config(
+            empty_root, extra_ckpt_dirs=[ext_ckpt_dir]
+        )
+        self.assertEqual(ckpt3.name, "sam2.1_hiera_base_plus.pt")
+        self.assertEqual(cfg3, "configs/sam2.1/sam2.1_hiera_b+.yaml")
+        hf_found = discover_local_grounding_dino_hf_dir(
+            "IDEA-Research/grounding-dino-tiny", empty_root, extra_ckpt_dirs=[ext_ckpt_dir]
+        )
+        self.assertEqual(hf_found, gdino_dir.resolve())
 
     # ------------------------------------------------------------------
     # 2. Mock Grounded-SAM-2 runner & COLMAP double-extension masks

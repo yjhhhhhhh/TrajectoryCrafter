@@ -60,8 +60,10 @@ def discover_sam2_checkpoint_and_config(
     gsam2_root: Path,
     explicit_checkpoint: str | None = None,
     explicit_config: str | None = None,
+    extra_ckpt_dirs: list[Path] | None = None,
 ) -> tuple[Path, str]:
-    """Locate a SAM2 checkpoint and its corresponding Hydra config under `gsam2_root`."""
+    """Locate a SAM2 checkpoint and its corresponding Hydra config under `gsam2_root`
+    or external checkpoint directories (e.g. `<DATA_ROOT>/checkpoints/Grounded-SAM-2`)."""
     if explicit_checkpoint:
         ckpt = Path(explicit_checkpoint).expanduser()
         if not ckpt.is_absolute():
@@ -80,11 +82,19 @@ def discover_sam2_checkpoint_and_config(
             "please pass --sam2_config explicitly."
         )
 
-    search_dirs = [
-        gsam2_root / "checkpoints",
-        gsam2_root,
-        gsam2_root.parent / "checkpoints",
-    ]
+    search_dirs: list[Path] = []
+    if extra_ckpt_dirs:
+        for d in extra_ckpt_dirs:
+            search_dirs.append(Path(d))
+            search_dirs.append(Path(d) / "checkpoints")
+    search_dirs.extend(
+        [
+            gsam2_root / "checkpoints",
+            gsam2_root,
+            gsam2_root.parent / "checkpoints" / "Grounded-SAM-2",
+            gsam2_root.parent / "checkpoints",
+        ]
+    )
     for fname, cfg_rel in _SAM2_CHECKPOINT_CANDIDATES:
         for base in search_dirs:
             cand = base / fname
@@ -94,9 +104,46 @@ def discover_sam2_checkpoint_and_config(
     searched = ", ".join(str(d) for d in search_dirs)
     raise FileNotFoundError(
         f"No SAM2 checkpoint (*.pt) found under [{searched}]. "
-        "Download e.g. sam2.1_hiera_large.pt or sam2.1_hiera_tiny.pt into "
+        "Download e.g. sam2.1_hiera_base_plus.pt into "
         f"{gsam2_root / 'checkpoints'} or pass --sam2_checkpoint."
     )
+
+
+def discover_local_grounding_dino_hf_dir(
+    model_id: str,
+    gsam2_root: Path,
+    extra_ckpt_dirs: list[Path] | None = None,
+) -> Path | None:
+    """Detect a local HuggingFace-format GroundingDINO directory (config.json + weights)."""
+    def _is_hf_dir(d: Path) -> bool:
+        return (
+            d.is_dir()
+            and (d / "config.json").is_file()
+            and ((d / "model.safetensors").is_file() or (d / "pytorch_model.bin").is_file())
+        )
+
+    cand_explicit = Path(model_id).expanduser()
+    if _is_hf_dir(cand_explicit):
+        return cand_explicit.resolve()
+
+    bases: list[Path] = []
+    if extra_ckpt_dirs:
+        bases.extend(Path(d) for d in extra_ckpt_dirs)
+    bases.extend(
+        [
+            gsam2_root.parent / "checkpoints" / "Grounded-SAM-2",
+            gsam2_root / "checkpoints",
+            gsam2_root / "gdino_checkpoints",
+            gsam2_root,
+        ]
+    )
+    subdirs = ("grounding-dino-tiny", "grounding-dino-base", "IDEA-Research/grounding-dino-tiny", "")
+    for base in bases:
+        for sub in subdirs:
+            cand = (base / sub) if sub else base
+            if _is_hf_dir(cand):
+                return cand.resolve()
+    return None
 
 
 def _list_jpg_frames(video_dir: Path) -> list[Path]:
@@ -110,13 +157,15 @@ def _list_jpg_frames(video_dir: Path) -> list[Path]:
 class _HFGroundingDINODetector:
     """Zero-C++-extension GroundingDINO detector backed by HuggingFace `transformers`."""
 
-    def __init__(self, model_id: str, device: str) -> None:
+    def __init__(self, model_id: str, device: str, *, local_files_only: bool = False) -> None:
         from transformers import AutoModelForZeroShotObjectDetection, AutoProcessor
 
         self.device = device
         self.model_id = model_id
-        self.processor = AutoProcessor.from_pretrained(model_id)
-        self.model = AutoModelForZeroShotObjectDetection.from_pretrained(model_id).to(device)
+        self.processor = AutoProcessor.from_pretrained(model_id, local_files_only=local_files_only)
+        self.model = AutoModelForZeroShotObjectDetection.from_pretrained(
+            model_id, local_files_only=local_files_only
+        ).to(device)
         self.model.eval()
 
         # transformers changed `box_threshold` -> `threshold` in v4.46+
@@ -151,28 +200,52 @@ class _HFGroundingDINODetector:
 
 
 class _LocalGroundingDINODetector:
-    """Fallback detector using local Grounded-SAM-2 `grounding_dino` + `gdino_checkpoints`."""
+    """Fallback detector using local Grounded-SAM-2 `grounding_dino` + `.pth` checkpoints."""
 
-    def __init__(self, gsam2_root: Path, device: str) -> None:
+    def __init__(
+        self,
+        gsam2_root: Path,
+        device: str,
+        extra_ckpt_dirs: list[Path] | None = None,
+    ) -> None:
         from grounding_dino.groundingdino.util.inference import load_model, predict
         import torchvision.transforms as T
 
-        cfg_candidates = [
-            gsam2_root / "grounding_dino/groundingdino/config/GroundingDINO_SwinT_OGC.py",
-            gsam2_root / "grounding_dino/groundingdino/config/GroundingDINO_SwinB_cfg.py",
+        pairs = [
+            (
+                gsam2_root / "grounding_dino/groundingdino/config/GroundingDINO_SwinT_OGC.py",
+                "groundingdino_swint_ogc.pth",
+            ),
+            (
+                gsam2_root / "grounding_dino/groundingdino/config/GroundingDINO_SwinB_cfg.py",
+                "groundingdino_swinb_cogcoor.pth",
+            ),
         ]
-        ckpt_candidates = [
-            gsam2_root / "gdino_checkpoints/groundingdino_swint_ogc.pth",
-            gsam2_root / "gdino_checkpoints/groundingdino_swinb_cogcoor.pth",
-        ]
+        ckpt_dirs: list[Path] = []
+        if extra_ckpt_dirs:
+            ckpt_dirs.extend(Path(d) for d in extra_ckpt_dirs)
+        ckpt_dirs.extend(
+            [
+                gsam2_root / "gdino_checkpoints",
+                gsam2_root / "checkpoints",
+                gsam2_root.parent / "checkpoints" / "Grounded-SAM-2",
+            ]
+        )
         selected: tuple[Path, Path] | None = None
-        for cfg_p, ckpt_p in zip(cfg_candidates, ckpt_candidates):
-            if cfg_p.is_file() and ckpt_p.is_file():
-                selected = (cfg_p, ckpt_p)
+        for cfg_p, ckpt_name in pairs:
+            if not cfg_p.is_file():
+                continue
+            for cdir in ckpt_dirs:
+                ckpt_p = cdir / ckpt_name
+                if ckpt_p.is_file():
+                    selected = (cfg_p, ckpt_p)
+                    break
+            if selected is not None:
                 break
         if selected is None:
+            searched = ", ".join(str(d) for d in ckpt_dirs)
             raise FileNotFoundError(
-                f"No local GroundingDINO checkpoint found under {gsam2_root / 'gdino_checkpoints'}"
+                f"No local GroundingDINO .pth checkpoint found under [{searched}]"
             )
 
         self.device = device
@@ -215,7 +288,21 @@ class _LocalGroundingDINODetector:
         return xyxy
 
 
-def _build_detector(model_id: str, gsam2_root: Path, device: str):
+def _build_detector(
+    model_id: str,
+    gsam2_root: Path,
+    device: str,
+    extra_ckpt_dirs: list[Path] | None = None,
+):
+    local_hf_dir = discover_local_grounding_dino_hf_dir(
+        model_id, gsam2_root, extra_ckpt_dirs=extra_ckpt_dirs
+    )
+    if local_hf_dir is not None:
+        print(f"==> [Grounded-SAM-2] Using local HF GroundingDINO: {local_hf_dir}", flush=True)
+        return _HFGroundingDINODetector(
+            model_id=str(local_hf_dir), device=device, local_files_only=True
+        )
+
     hf_err: Exception | None = None
     try:
         return _HFGroundingDINODetector(model_id=model_id, device=device)
@@ -227,7 +314,9 @@ def _build_detector(model_id: str, gsam2_root: Path, device: str):
             flush=True,
         )
     try:
-        return _LocalGroundingDINODetector(gsam2_root=gsam2_root, device=device)
+        return _LocalGroundingDINODetector(
+            gsam2_root=gsam2_root, device=device, extra_ckpt_dirs=extra_ckpt_dirs
+        )
     except Exception as local_exc:
         raise RuntimeError(
             f"Failed to load GroundingDINO via HuggingFace ({hf_err}) "
@@ -333,11 +422,15 @@ def run_worker(args: argparse.Namespace) -> None:
     with Image.open(frame_paths[0]) as im0:
         w, h = im0.size
 
+    extra_ckpt_dirs = (
+        [Path(args.ckpt_dir).expanduser().resolve()] if args.ckpt_dir else None
+    )
     prompt = normalize_gdino_prompt(args.text)
     ckpt_path, sam2_cfg = discover_sam2_checkpoint_and_config(
         gsam2_root,
         explicit_checkpoint=args.sam2_checkpoint,
         explicit_config=args.sam2_config,
+        extra_ckpt_dirs=extra_ckpt_dirs,
     )
     device = args.device if (args.device != "cuda" or torch.cuda.is_available()) else "cpu"
 
@@ -347,7 +440,9 @@ def run_worker(args: argparse.Namespace) -> None:
         flush=True,
     )
 
-    detector = _build_detector(args.grounding_model_id, gsam2_root, device)
+    detector = _build_detector(
+        args.grounding_model_id, gsam2_root, device, extra_ckpt_dirs=extra_ckpt_dirs
+    )
     video_predictor = build_sam2_video_predictor(sam2_cfg, str(ckpt_path), device=device)
     sam2_image_model = build_sam2(sam2_cfg, str(ckpt_path), device=device)
     image_predictor = SAM2ImagePredictor(sam2_image_model)
@@ -510,6 +605,7 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--min_box_area_ratio", type=float, default=0.0005)
     p.add_argument("--sam2_checkpoint", type=str, default=None)
     p.add_argument("--sam2_config", type=str, default=None)
+    p.add_argument("--ckpt_dir", type=str, default=None)
     p.add_argument("--grounding_model_id", type=str, default="IDEA-Research/grounding-dino-tiny")
     p.add_argument("--device", type=str, default="cuda")
     return p

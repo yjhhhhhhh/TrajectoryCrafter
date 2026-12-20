@@ -37,8 +37,10 @@ PROPAINTER_ROOT="${DATA_ROOT}/ProPainter"
 GSAM2_ROOT=""                 # Empty = auto-resolve sibling Grounded-SAM-2 next to PROPAINTER_ROOT
 GSAM2_PYTHON=""               # Empty = auto-detect active trajcrafter python or isolated sam2 env
 GSAM2_RUNNER=""               # Empty = built-in models/grounded_sam2_worker.py
+GSAM2_CKPT_DIR="${CKPT_DIR}/Grounded-SAM-2"
 GSAM2_CHECKPOINT=""
 GSAM2_CONFIG=""
+GSAM2_GROUNDING_MODEL=""      # Empty = auto-detect local HF dir under GSAM2_CKPT_DIR or HF hub
 CONDA_ENV_SEARCH_ROOT="/Data/yanjiahui/conda_envs"
 
 export HF_HOME="${DATA_ROOT}/hf_cache"
@@ -147,8 +149,10 @@ Options:
   --gsam2-root <dir>              Grounded-SAM-2 repo root (default: sibling Grounded-SAM-2 beside ProPainter)
   --gsam2-python <python>         Python binary for Grounded-SAM-2 (default: auto-detect)
   --gsam2-runner <script>         Optional custom Grounded-SAM-2 runner script
+  --gsam2-ckpt-dir <dir>          Directory holding SAM2 & GroundingDINO weights (default: ${CKPT_DIR}/Grounded-SAM-2)
   --gsam2-checkpoint <pt>         Optional explicit SAM2 checkpoint path
   --gsam2-config <yaml>           Optional explicit SAM2 Hydra config path
+  --gsam2-grounding-model <path>  Optional local GroundingDINO HF dir or model ID
   --gsam2-step <int>              Keyframe re-detection stride for SAM2 tracking (default: 20)
   --gsam2-max-side <int>          Max image long edge passed to SAM2 tracker (default: 1024)
   --colmap-mask-dilate <px>       Foreground exclusion dilation (px) for GLOMAP/COLMAP SIFT (default: 8)
@@ -212,8 +216,10 @@ while [[ $# -gt 0 ]]; do
         --gsam2-root)                 GSAM2_ROOT="$2"; shift 2 ;;
         --gsam2-python)               GSAM2_PYTHON="$2"; shift 2 ;;
         --gsam2-runner)               GSAM2_RUNNER="$2"; shift 2 ;;
+        --gsam2-ckpt-dir)             GSAM2_CKPT_DIR="$2"; shift 2 ;;
         --gsam2-checkpoint)           GSAM2_CHECKPOINT="$2"; shift 2 ;;
         --gsam2-config)               GSAM2_CONFIG="$2"; shift 2 ;;
+        --gsam2-grounding-model)      GSAM2_GROUNDING_MODEL="$2"; shift 2 ;;
         --gsam2-step)                 GSAM2_STEP="$2"; shift 2 ;;
         --gsam2-box-thresh)           GSAM2_BOX_THRESH="$2"; shift 2 ;;
         --gsam2-text-thresh)          GSAM2_TEXT_THRESH="$2"; shift 2 ;;
@@ -491,11 +497,17 @@ else
             if [[ -n "${GSAM2_RUNNER}" ]]; then
                 TRAJ_CMD+=(--gsam2_runner "${GSAM2_RUNNER}")
             fi
+            if [[ -n "${GSAM2_CKPT_DIR}" && -d "${GSAM2_CKPT_DIR}" ]]; then
+                TRAJ_CMD+=(--gsam2_ckpt_dir "${GSAM2_CKPT_DIR}")
+            fi
             if [[ -n "${GSAM2_CHECKPOINT}" ]]; then
                 TRAJ_CMD+=(--gsam2_checkpoint "${GSAM2_CHECKPOINT}")
             fi
             if [[ -n "${GSAM2_CONFIG}" ]]; then
                 TRAJ_CMD+=(--gsam2_config "${GSAM2_CONFIG}")
+            fi
+            if [[ -n "${GSAM2_GROUNDING_MODEL}" ]]; then
+                TRAJ_CMD+=(--gsam2_grounding_model_id "${GSAM2_GROUNDING_MODEL}")
             fi
         fi
     fi

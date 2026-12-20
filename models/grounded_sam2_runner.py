@@ -39,6 +39,7 @@ class GroundedSAM2Config:
     custom_runner: str | None = None
     sam2_checkpoint: str | None = None
     sam2_config: str | None = None
+    ckpt_dir: str | None = None
     grounding_model_id: str = "IDEA-Research/grounding-dino-tiny"
     step: int = 20
     box_threshold: float = 0.35
@@ -436,6 +437,8 @@ def run_grounded_sam2_masks(
                 cmd += ["--sam2_checkpoint", str(cfg.sam2_checkpoint)]
             if cfg.sam2_config:
                 cmd += ["--sam2_config", str(cfg.sam2_config)]
+            if cfg.ckpt_dir:
+                cmd += ["--ckpt_dir", str(cfg.ckpt_dir)]
             cwd = gsam2_root
 
         _run_streaming_subprocess(cmd, cwd=cwd)
