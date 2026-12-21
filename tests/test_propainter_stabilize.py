@@ -482,7 +482,7 @@ class TestProPainterStabilize(unittest.TestCase):
 
             parser = inf.get_parser()
             defaults = parser.parse_args([])
-            self.assertEqual(defaults.inpaint_backend, "propainter")
+            self.assertEqual(defaults.inpaint_backend, "diffueraser")
             self.assertAlmostEqual(defaults.crop_ratio, 0.0)
             self.assertEqual(defaults.out_max_res, 1280)
             self.assertAlmostEqual(defaults.fg_depth_gap, 0.18)

@@ -350,9 +350,81 @@ def get_parser():
     parser.add_argument(
         '--inpaint_backend',
         type=str,
-        default='propainter',
-        choices=['propainter', 'diffusion'],
-        help="Hole-inpainting backend for stabilize mode: 'propainter' (default, fast & sharp) or 'diffusion' (legacy 5B CogVideoX)",
+        default='diffueraser',
+        choices=['diffueraser', 'propainter', 'diffusion'],
+        help="Hole-inpainting backend for stabilize mode: 'diffueraser' (default, diffusion video inpainting), 'propainter', or 'diffusion' (legacy 5B CogVideoX)",
+    )
+    parser.add_argument(
+        '--diffueraser_root',
+        type=str,
+        default='/Data/yanjiahui/datasets/TrajectoryCrafter/DiffuEraser',
+        help='Path to DiffuEraser repository root containing diffueraser/diffueraser.py and weights/',
+    )
+    parser.add_argument(
+        '--diffueraser_python',
+        type=str,
+        default=None,
+        help='Optional Python executable for DiffuEraser subprocess (defaults to current interpreter)',
+    )
+    parser.add_argument(
+        '--diffueraser_weights_dir',
+        type=str,
+        default=None,
+        help='Optional directory containing DiffuEraser weights subfolders (diffuEraser, stable-diffusion-v1-5, sd-vae-ft-mse, PCM_Weights, propainter)',
+    )
+    parser.add_argument(
+        '--diffueraser_ckpt',
+        type=str,
+        default='2-Step',
+        help="DiffuEraser PCM checkpoint preset (default: '2-Step'; e.g. '2-Step', '4-Step', '8-Step')",
+    )
+    parser.add_argument(
+        '--diffueraser_max_img_size',
+        type=int,
+        default=960,
+        help='DiffuEraser max_img_size long edge for attempt 1 (default: 960, ~20GB VRAM on 24GB GPU; auto-falls back on OOM)',
+    )
+    parser.add_argument(
+        '--diffueraser_mask_dilation',
+        type=int,
+        default=4,
+        help='DiffuEraser mask_dilation_iter (auto-capped to <=2 when fg_decouple is active, default: 4)',
+    )
+    parser.add_argument(
+        '--diffueraser_subvideo_length',
+        type=int,
+        default=50,
+        help='DiffuEraser ProPainter-prior subvideo_length for attempt 1 (default: 50)',
+    )
+    parser.add_argument(
+        '--diffueraser_neighbor_length',
+        type=int,
+        default=10,
+        help='DiffuEraser ProPainter-prior neighbor_length for attempt 1 (default: 10)',
+    )
+    parser.add_argument(
+        '--diffueraser_ref_stride',
+        type=int,
+        default=10,
+        help='DiffuEraser ProPainter-prior ref_stride for attempt 1 (default: 10)',
+    )
+    parser.add_argument(
+        '--diffueraser_chunk_core',
+        type=int,
+        default=150,
+        help='Outer chunk core frame count for long-video DiffuEraser inference (default: 150)',
+    )
+    parser.add_argument(
+        '--diffueraser_chunk_context',
+        type=int,
+        default=16,
+        help='Symmetric context frames on each side of a DiffuEraser chunk for temporal continuity (default: 16)',
+    )
+    parser.add_argument(
+        '--diffueraser_no_blend',
+        action='store_true',
+        default=False,
+        help='Disable DiffuEraser internal Gaussian mask blending (default uses blended=True)',
     )
     parser.add_argument(
         '--crop_ratio',

@@ -12,6 +12,7 @@ from PIL import Image
 from models.crosstransformer3d import CrossTransformer3DModel
 from models.autoencoder_magvit import AutoencoderKLCogVideoX
 from models.pipeline_trajectorycrafter import TrajCrafter_Pipeline
+from models.diffueraser_runner import DiffuEraserRunConfig, run_diffueraser_inpainting
 from models.propainter_runner import ProPainterRunConfig, run_propainter_inpainting
 from models.matanyone_runner import MatAnyoneError, MatAnyoneRunConfig, run_matanyone_alpha_matting
 from models.stabilize_utils import (
@@ -746,10 +747,10 @@ class TrajCrafter:
                 out_fps = src_fps
                 print(f"==> Detected source video FPS: {out_fps:.3f}")
 
-        inpaint_backend = str(getattr(opts, "inpaint_backend", "propainter")).lower()
-        if inpaint_backend not in {"propainter", "diffusion"}:
+        inpaint_backend = str(getattr(opts, "inpaint_backend", "diffueraser")).lower()
+        if inpaint_backend not in {"diffueraser", "propainter", "diffusion"}:
             raise ValueError(
-                f"Unsupported --inpaint_backend: {inpaint_backend!r}. Use 'propainter' or 'diffusion'."
+                f"Unsupported --inpaint_backend: {inpaint_backend!r}. Use 'diffueraser', 'propainter', or 'diffusion'."
             )
         crop_ratio = float(getattr(opts, "crop_ratio", 0.0))
         fg_protect = not bool(getattr(opts, "no_fg_protect", False))
@@ -884,7 +885,7 @@ class TrajCrafter:
                 encoding="utf-8",
             )
         else:
-            print("==> [Stabilize] ProPainter backend selected: skipping BLIP-2 and 5B diffusion models.")
+            print(f"==> [Stabilize] {inpaint_backend} backend selected: skipping BLIP-2 and 5B diffusion models.")
 
         # 3 & 4. Depth estimation & alignment (6dof only; rotation_only uses exact depth-free homography)
         depths_cpu: torch.Tensor | None = None
@@ -1233,8 +1234,8 @@ class TrajCrafter:
             or getattr(opts, "keep_chunks", False)
         )
 
-        # ==================== ProPainter Pure Inpainting Backend ====================
-        if inpaint_backend == "propainter":
+        # ==================== DiffuEraser / ProPainter Inpainting Backend ====================
+        if inpaint_backend in {"diffueraser", "propainter"}:
             save_video(
                 frames_u8.permute(0, 2, 3, 1),
                 os.path.join(opts.save_dir, "input.mp4"),
@@ -1259,7 +1260,7 @@ class TrajCrafter:
             )
 
             if opts.render_only:
-                print("==> [Stabilize] --render_only enabled; stopping before ProPainter.")
+                print(f"==> [Stabilize] --render_only enabled; stopping before {inpaint_backend}.")
                 return
 
             frames_hi = frames_u8.permute(1, 0, 2, 3).contiguous()  # [3, N, H, W] uint8
@@ -1276,42 +1277,84 @@ class TrajCrafter:
             gc.collect()
             torch.cuda.empty_cache()
 
-            pp_mask_dilate = int(opts.propainter_mask_dilate)
-            if use_fg_decouple:
-                # Foreground cutout is already pre-dilated by fg_bg_dilate_px; keep ProPainter
-                # dilation tight (<=1px) so sharp static background tiles around the subject stay intact.
-                pp_mask_dilate = min(pp_mask_dilate, 1)
+            if inpaint_backend == "diffueraser":
+                de_pre_dilate = int(getattr(opts, "propainter_mask_dilate", 2))
+                de_iter_dilate = int(getattr(opts, "diffueraser_mask_dilation", 4))
+                if use_fg_decouple:
+                    de_pre_dilate = min(de_pre_dilate, 1)
+                    de_iter_dilate = min(de_iter_dilate, 2)
 
-            pp_work_dir = Path(opts.save_dir) / "_propainter_tmp"
-            pp_cfg = ProPainterRunConfig(
-                propainter_root=Path(opts.propainter_root),
-                scale=float(opts.propainter_scale),
-                max_inpaint_res=max(proc_w, proc_h),
-                mask_dilate=pp_mask_dilate,
-                fg_depth_gap=fg_depth_gap,
-                subvideo_length=int(opts.propainter_subvideo_length),
-                neighbor_length=int(opts.propainter_neighbor_length),
-                ref_stride=int(opts.propainter_ref_stride),
-                chunk_core_frames=int(opts.propainter_chunk_core),
-                chunk_context_frames=int(opts.propainter_chunk_context),
-                fps=out_fps,
-                fp16=not bool(getattr(opts, "propainter_fp32", False)),
-                keep_attempts=keep_intermediate,
-            )
+                inpaint_work_dir = Path(opts.save_dir) / "_diffueraser_tmp"
+                de_weights_opt = getattr(opts, "diffueraser_weights_dir", None)
+                pp_fallback_opt = getattr(opts, "propainter_root", None)
+                de_cfg = DiffuEraserRunConfig(
+                    diffueraser_root=Path(opts.diffueraser_root),
+                    python_exe=getattr(opts, "diffueraser_python", None),
+                    weights_dir=Path(de_weights_opt) if de_weights_opt else None,
+                    propainter_weights_fallback=Path(pp_fallback_opt) if pp_fallback_opt else None,
+                    ckpt=str(getattr(opts, "diffueraser_ckpt", "2-Step")),
+                    max_img_size=int(getattr(opts, "diffueraser_max_img_size", 960)),
+                    mask_dilate=de_pre_dilate,
+                    diffueraser_mask_dilation=de_iter_dilate,
+                    fg_depth_gap=fg_depth_gap,
+                    subvideo_length=int(getattr(opts, "diffueraser_subvideo_length", 50)),
+                    neighbor_length=int(getattr(opts, "diffueraser_neighbor_length", 10)),
+                    ref_stride=int(getattr(opts, "diffueraser_ref_stride", 10)),
+                    chunk_core_frames=int(getattr(opts, "diffueraser_chunk_core", 150)),
+                    chunk_context_frames=int(getattr(opts, "diffueraser_chunk_context", 16)),
+                    fps=out_fps,
+                    seed=int(getattr(opts, "seed", 43)),
+                    blended=not bool(getattr(opts, "diffueraser_no_blend", False)),
+                    keep_attempts=keep_intermediate,
+                )
+                pp_inpainted, inpaint_meta = run_diffueraser_inpainting(
+                    cond_hi,
+                    mask_hi,
+                    work_dir=inpaint_work_dir,
+                    cfg=de_cfg,
+                    warped_depth_highres=wdepth_hi,
+                )
+                inpaint_meta["crop_stats"] = crop_stats
+                (Path(opts.save_dir) / "diffueraser_meta.json").write_text(
+                    json.dumps(inpaint_meta, indent=2, ensure_ascii=False), encoding="utf-8"
+                )
+            else:
+                pp_mask_dilate = int(opts.propainter_mask_dilate)
+                if use_fg_decouple:
+                    # Foreground cutout is already pre-dilated by fg_bg_dilate_px; keep ProPainter
+                    # dilation tight (<=1px) so sharp static background tiles around the subject stay intact.
+                    pp_mask_dilate = min(pp_mask_dilate, 1)
 
-            pp_inpainted, pp_meta = run_propainter_inpainting(
-                cond_hi,
-                mask_hi,
-                work_dir=pp_work_dir,
-                cfg=pp_cfg,
-                warped_depth_highres=wdepth_hi,
-            )
-            pp_meta["crop_stats"] = crop_stats
-            (Path(opts.save_dir) / "propainter_meta.json").write_text(
-                json.dumps(pp_meta, indent=2, ensure_ascii=False), encoding="utf-8"
-            )
+                inpaint_work_dir = Path(opts.save_dir) / "_propainter_tmp"
+                pp_cfg = ProPainterRunConfig(
+                    propainter_root=Path(opts.propainter_root),
+                    scale=float(opts.propainter_scale),
+                    max_inpaint_res=max(proc_w, proc_h),
+                    mask_dilate=pp_mask_dilate,
+                    fg_depth_gap=fg_depth_gap,
+                    subvideo_length=int(opts.propainter_subvideo_length),
+                    neighbor_length=int(opts.propainter_neighbor_length),
+                    ref_stride=int(opts.propainter_ref_stride),
+                    chunk_core_frames=int(opts.propainter_chunk_core),
+                    chunk_context_frames=int(opts.propainter_chunk_context),
+                    fps=out_fps,
+                    fp16=not bool(getattr(opts, "propainter_fp32", False)),
+                    keep_attempts=keep_intermediate,
+                )
 
-            # Save raw ProPainter output (gen.mp4 + optional audio)
+                pp_inpainted, inpaint_meta = run_propainter_inpainting(
+                    cond_hi,
+                    mask_hi,
+                    work_dir=inpaint_work_dir,
+                    cfg=pp_cfg,
+                    warped_depth_highres=wdepth_hi,
+                )
+                inpaint_meta["crop_stats"] = crop_stats
+                (Path(opts.save_dir) / "propainter_meta.json").write_text(
+                    json.dumps(inpaint_meta, indent=2, ensure_ascii=False), encoding="utf-8"
+                )
+
+            # Save raw inpainting output (gen.mp4 + optional audio)
             gen_path = os.path.join(opts.save_dir, "gen.mp4")
             save_video(pp_inpainted.permute(1, 2, 3, 0), gen_path, fps=out_fps)
             if opts.source_video is not None:
@@ -1395,7 +1438,7 @@ class TrajCrafter:
                     f"compositing rigidly-stabilized foreground layer "
                     f"(matting={'matanyone' if inst_alphas else 'guided_filter_tight'})..."
                 )
-                blended_hi, fg_comp_stats = warp_and_composite_foreground_layer(
+                blended_hi, fg_comp_stats, fg_only_u8 = warp_and_composite_foreground_layer(
                     bg_clean_hi=blended_hi,
                     src_frames_u8=frames_hi.permute(1, 0, 2, 3),
                     fg_mask_n1hw=fg_mask_n1hw,
@@ -1414,7 +1457,12 @@ class TrajCrafter:
                     matte_radius=fg_matte_radius,
                     occl_depth_margin=fg_occl_depth_margin,
                     device=opts.device,
+                    return_fg_only=True,
                 )
+                fg_only_path = os.path.join(opts.save_dir, "fg_only.mp4")
+                save_video(fg_only_u8.permute(1, 2, 3, 0), fg_only_path, fps=out_fps)
+                del fg_only_u8
+                print(f"==> [Stabilize] Saved foreground-only video -> {fg_only_path}")
                 fg_report = {
                     "fg_mask_dir": str(resolved_fg_mask_dir),
                     "fg_instance_dir": (
@@ -1459,12 +1507,12 @@ class TrajCrafter:
                 del pose_s_cpu, pose_t_cpu, K_warp_cpu, fg_mask_n1hw
                 fg_inst_nhw = None
 
-            if not keep_intermediate and pp_work_dir.is_dir():
-                shutil.rmtree(pp_work_dir, ignore_errors=True)
-                print(f"==> [Stabilize] Cleaned temporary ProPainter workspace: {pp_work_dir}")
+            if not keep_intermediate and inpaint_work_dir.is_dir():
+                shutil.rmtree(inpaint_work_dir, ignore_errors=True)
+                print(f"==> [Stabilize] Cleaned temporary {inpaint_backend} workspace: {inpaint_work_dir}")
 
             print(
-                f"==> [Stabilize] ProPainter completed! HD blended video: {blended_path}"
+                f"==> [Stabilize] {inpaint_backend} completed! HD blended video: {blended_path}"
             )
             return
 
@@ -1683,7 +1731,7 @@ class TrajCrafter:
             if use_fg_decouple and fg_mask_n1hw is not None:
                 bg_clean_path = os.path.join(opts.save_dir, "bg_clean.mp4")
                 save_video(blended_hi.permute(1, 2, 3, 0), bg_clean_path, fps=out_fps)
-                blended_hi, fg_comp_stats = warp_and_composite_foreground_layer(
+                blended_hi, fg_comp_stats, fg_only_u8 = warp_and_composite_foreground_layer(
                     bg_clean_hi=blended_hi,
                     src_frames_u8=frames_hi_u8.permute(1, 0, 2, 3),
                     fg_mask_n1hw=fg_mask_n1hw,
@@ -1701,7 +1749,12 @@ class TrajCrafter:
                     matte_radius=fg_matte_radius,
                     occl_depth_margin=fg_occl_depth_margin,
                     device=opts.device,
+                    return_fg_only=True,
                 )
+                fg_only_path = os.path.join(opts.save_dir, "fg_only.mp4")
+                save_video(fg_only_u8.permute(1, 2, 3, 0), fg_only_path, fps=out_fps)
+                del fg_only_u8
+                print(f"==> [Stabilize] Saved foreground-only video -> {fg_only_path}")
                 (Path(opts.save_dir) / "fg_decouple_stats.json").write_text(
                     json.dumps(
                         {"depth_anchoring": fg_depth_stats, "compositing": fg_comp_stats},

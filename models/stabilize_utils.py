@@ -2348,7 +2348,8 @@ def warp_and_composite_foreground_layer(
     matte_radius: int = 2,
     occl_depth_margin: float = 0.25,
     device: str | torch.device = "cpu",
-) -> tuple[torch.Tensor, dict[str, Any]]:
+    return_fg_only: bool = False,
+) -> tuple[torch.Tensor, dict[str, Any]] | tuple[torch.Tensor, dict[str, Any], torch.Tensor]:
     """Warp dynamic foregrounds rigidly (planar billboard homography + bicubic sampling),
     refine hair/edge alpha via Color Guided Filter + foreground color decontamination,
     preserve grounded foot contact shadows, respect closer static occluders, and composite
@@ -2361,9 +2362,12 @@ def warp_and_composite_foreground_layer(
         pose_s_n44: `[N, 4, 4]` source w2c matrices.
         pose_t_n44: `[N, 4, 4]` target stabilized w2c matrices.
         K_n33: `[N, 3, 3]` camera intrinsics scaled to `(W, H)`.
+        return_fg_only: When True, also returns `[3, N, H, W]` uint8 premultiplied
+            foreground-only video on pure black background for clean segmentation inspection.
 
     Returns:
-        `(composited_u8 [3, N, H, W] uint8, diagnostics dict)`
+        `(composited_u8 [3, N, H, W] uint8, diagnostics dict)` or, when `return_fg_only=True`,
+        `(composited_u8, diagnostics dict, fg_only_u8 [3, N, H, W] uint8)`.
     """
     import torch.nn.functional as F
 
@@ -2374,6 +2378,9 @@ def warp_and_composite_foreground_layer(
     dev = torch.device(device)
 
     out_u8 = torch.empty((3, n_frames, h, w), dtype=torch.uint8)
+    fg_only_u8 = (
+        torch.zeros((3, n_frames, h, w), dtype=torch.uint8) if return_fg_only else None
+    )
     frames_composited = 0
     total_fg_px = 0
     total_occl_px = 0
@@ -2436,6 +2443,7 @@ def warp_and_composite_foreground_layer(
         t_rel = T_s2t[0, :3, 3]
 
         comp = bg_i
+        fg_layer = torch.zeros_like(bg_i) if fg_only_u8 is not None else None
         frame_had_shadow = False
 
         for oid, m_k, d_k in inst_entries:
@@ -2513,10 +2521,14 @@ def warp_and_composite_foreground_layer(
 
             total_fg_px += int((alpha_w > 0.5).sum().item())
             comp = (alpha_w * fg_w + (1.0 - alpha_w) * comp).clamp(0.0, 1.0)
+            if fg_layer is not None:
+                fg_layer = (alpha_w * fg_w + (1.0 - alpha_w) * fg_layer).clamp(0.0, 1.0)
 
         if frame_had_shadow:
             shadow_frames += 1
         out_u8[:, i] = (comp[0] * 255.0 + 0.5).to(torch.uint8).cpu()
+        if fg_only_u8 is not None and fg_layer is not None:
+            fg_only_u8[:, i] = (fg_layer[0] * 255.0 + 0.5).to(torch.uint8).cpu()
 
     stats = {
         "frames_total": n_frames,
@@ -2530,6 +2542,8 @@ def warp_and_composite_foreground_layer(
         "occl_depth_margin": float(occl_depth_margin),
         "crop_box_xyxy": list(crop_box_xyxy) if crop_box_xyxy is not None else None,
     }
+    if fg_only_u8 is not None:
+        return out_u8, stats, fg_only_u8
     return out_u8, stats
 
 

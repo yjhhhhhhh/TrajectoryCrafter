@@ -4,10 +4,10 @@ set -euo pipefail
 # ==============================================================================
 # One-click server script:
 #   Video -> Grounded-SAM-2 FG/BG Split -> Masked GLOMAP -> StabiGS Trajectory
-#         -> Static-BG 6DoF Warp + Single-Pass ProPainter -> Rigid FG Composite
+#         -> Static-BG 6DoF Warp + DiffuEraser Inpainting -> Rigid FG Composite (+ fg_only.mp4)
 #
 # Examples:
-#   # 1. Default (Grounded-SAM-2 "person" + GLOMAP + Layered ProPainter HD):
+#   # 1. Default (Grounded-SAM-2 "person" + GLOMAP + Layered DiffuEraser HD):
 #   bash traj_stabilizer/run_stabilize_server.sh /Data/yanjiahui/datasets/TrajectoryCrafter/videos/test.mp4
 #
 #   # 2. Custom dynamic prompt (e.g. people & vehicles) + mild 6% crop:
@@ -33,6 +33,9 @@ TC_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
 DATA_ROOT="/Data/yanjiahui/datasets/TrajectoryCrafter"
 RESULT_ROOT="/Data/yanjiahui/results/TrajectoryCrafter"
 CKPT_DIR="${DATA_ROOT}/checkpoints"
+DIFFUERASER_ROOT="${DATA_ROOT}/DiffuEraser"
+DIFFUERASER_PYTHON=""         # Empty = auto-detect isolated diffueraser env or active trajcrafter python
+DIFFUERASER_WEIGHTS_DIR=""    # Empty = auto-detect <DiffuEraser>/weights or checkpoints/DiffuEraser
 PROPAINTER_ROOT="${DATA_ROOT}/ProPainter"
 GSAM2_ROOT=""                 # Empty = auto-resolve sibling Grounded-SAM-2 next to PROPAINTER_ROOT
 GSAM2_PYTHON=""               # Empty = auto-detect active trajcrafter python or isolated sam2 env
@@ -75,7 +78,7 @@ FG_OCCL_MARGIN="0.25"
 FG_MIN_AREA_RATIO="0.005"     # Auto-filter distant background pedestrians (<0.5% screen area)
 FG_MAX_LOCAL_DEPTH_RATIO="0.80" # Auto-filter distant people & glass reflections (depth ~= bg)
 EXTERNAL_FG_MASK_DIR=""
-INPAINT_BACKEND="propainter"  # "propainter" (default, fast & sharp) or "diffusion" (legacy 5B)
+INPAINT_BACKEND="diffueraser" # "diffueraser" (default, diffusion inpainting), "propainter", or "diffusion" (legacy 5B)
 CROP_RATIO="0.0"              # 0.0 = no crop; e.g. 0.06 removes ~3% per side to shrink extreme holes
 OUT_MAX_RES="1280"            # HD warp & composite output long edge (1280=720p, 1920=1080p, 0=proc res)
 FG_DEPTH_GAP="0.18"           # Depth gap threshold to protect closer foreground from mask bleed
@@ -86,6 +89,15 @@ FLYING_PIXEL_THRESH="0.08"    # Filter steep depth-ramp flying pixels before 6do
 DEPTH_WINDOW_SIZE=""
 DEPTH_OVERLAP=""
 DEPTH_VAE_CHUNK="0"
+DIFFUERASER_CKPT="2-Step"
+DIFFUERASER_MAX_IMG_SIZE="960"
+DIFFUERASER_MASK_DILATION="4"
+DIFFUERASER_SUBVIDEO_LEN="50"
+DIFFUERASER_NEIGHBOR_LEN="10"
+DIFFUERASER_REF_STRIDE="10"
+DIFFUERASER_CHUNK_CORE="150"
+DIFFUERASER_CHUNK_CONTEXT="16"
+DIFFUERASER_NO_BLEND="false"
 PROPAINTER_SCALE="1.0"        # Initial ProPainter scale (1.0 = full base res; auto-fallbacks on OOM)
 PROPAINTER_MASK_DILATE="2"    # Depth-safe hole mask dilation px before ProPainter
 PROPAINTER_SUBVIDEO_LEN="40"
@@ -126,7 +138,16 @@ Usage:
 
 Options:
   --traj-pt <file.pt>             Resume Step 2 directly from an existing stabilized trajectory .pt (skips COLMAP)
-  --inpaint-backend <name>        propainter (default) or diffusion (legacy 5B CogVideoX)
+  --inpaint-backend <name>        diffueraser (default), propainter, or diffusion (legacy 5B CogVideoX)
+  --diffueraser-root <dir>        DiffuEraser repo root (default: auto-detect ~/preprocess/DiffuEraser or ${DATA_ROOT}/DiffuEraser)
+  --diffueraser-python <python>   Optional Python binary for DiffuEraser subprocess (default: auto-detect)
+  --diffueraser-weights <dir>     Optional DiffuEraser weights root (default: <DiffuEraser>/weights or checkpoints/DiffuEraser)
+  --diffueraser-ckpt <preset>     DiffuEraser PCM checkpoint preset (default: 2-Step)
+  --diffueraser-max-img-size <px> DiffuEraser max_img_size for attempt 1 (default: 960; auto-fallbacks on OOM)
+  --diffueraser-mask-dilation <n> DiffuEraser mask_dilation_iter (auto-capped <=2 with fg_decouple, default: 4)
+  --diffueraser-chunk-core <n>    Outer chunk core frames for long-video DiffuEraser (default: 150)
+  --diffueraser-chunk-context <n> Symmetric context frames around each DiffuEraser chunk (default: 16)
+  --diffueraser-no-blend          Disable DiffuEraser internal Gaussian blending
   --crop-ratio <float>            Optional center-crop ratio in [0.0, 0.4] before inpainting (default: 0.0)
   --out-max-res <int>             Max long edge for HD warp & output (1280=720p default, 1920=1080p, 0=proc res)
   --fg-depth-gap <float>          Relative depth threshold for foreground contour protection (default: 0.18)
@@ -201,6 +222,18 @@ while [[ $# -gt 0 ]]; do
         --image-dir)                  IMAGE_DIR="$2"; shift 2 ;;
         --traj-pt)                    EXTERNAL_TRAJ_PT="$2"; shift 2 ;;
         --inpaint-backend)            INPAINT_BACKEND="$2"; shift 2 ;;
+        --diffueraser-root)           DIFFUERASER_ROOT="$2"; shift 2 ;;
+        --diffueraser-python)         DIFFUERASER_PYTHON="$2"; shift 2 ;;
+        --diffueraser-weights)        DIFFUERASER_WEIGHTS_DIR="$2"; shift 2 ;;
+        --diffueraser-ckpt)           DIFFUERASER_CKPT="$2"; shift 2 ;;
+        --diffueraser-max-img-size)   DIFFUERASER_MAX_IMG_SIZE="$2"; shift 2 ;;
+        --diffueraser-mask-dilation)  DIFFUERASER_MASK_DILATION="$2"; shift 2 ;;
+        --diffueraser-subvideo-length) DIFFUERASER_SUBVIDEO_LEN="$2"; shift 2 ;;
+        --diffueraser-neighbor-length) DIFFUERASER_NEIGHBOR_LEN="$2"; shift 2 ;;
+        --diffueraser-ref-stride)     DIFFUERASER_REF_STRIDE="$2"; shift 2 ;;
+        --diffueraser-chunk-core)     DIFFUERASER_CHUNK_CORE="$2"; shift 2 ;;
+        --diffueraser-chunk-context)  DIFFUERASER_CHUNK_CONTEXT="$2"; shift 2 ;;
+        --diffueraser-no-blend)       DIFFUERASER_NO_BLEND="true"; shift ;;
         --crop-ratio)                 CROP_RATIO="$2"; shift 2 ;;
         --out-max-res)                OUT_MAX_RES="$2"; shift 2 ;;
         --fg-depth-gap)               FG_DEPTH_GAP="$2"; shift 2 ;;
@@ -284,9 +317,28 @@ if [[ -z "${VIDEO_PATH}" && -z "${SPARSE_DIR}" && -z "${EXTERNAL_TRAJ_PT}" ]]; t
     exit 1
 fi
 
-if [[ "${INPAINT_BACKEND}" != "propainter" && "${INPAINT_BACKEND}" != "diffusion" ]]; then
-    echo "[ERROR] Invalid --inpaint-backend: '${INPAINT_BACKEND}' (must be 'propainter' or 'diffusion')." >&2
+if [[ "${INPAINT_BACKEND}" != "diffueraser" && "${INPAINT_BACKEND}" != "propainter" && "${INPAINT_BACKEND}" != "diffusion" ]]; then
+    echo "[ERROR] Invalid --inpaint-backend: '${INPAINT_BACKEND}' (must be 'diffueraser', 'propainter', or 'diffusion')." >&2
     exit 1
+fi
+
+if [[ ! -f "${DIFFUERASER_ROOT}/diffueraser/diffueraser.py" ]]; then
+    for cand in "${HOME}/preprocess/DiffuEraser" "${DATA_ROOT}/DiffuEraser" "${HOME}/DiffuEraser"; do
+        if [[ -f "${cand}/diffueraser/diffueraser.py" ]]; then
+            echo "[INFO] Auto-detected DiffuEraser at: ${cand}"
+            DIFFUERASER_ROOT="${cand}"
+            break
+        fi
+    done
+fi
+
+if [[ -z "${DIFFUERASER_WEIGHTS_DIR}" ]]; then
+    for cand in "${DIFFUERASER_ROOT}/weights" "${CKPT_DIR}/DiffuEraser"; do
+        if [[ -d "${cand}/diffuEraser" ]]; then
+            DIFFUERASER_WEIGHTS_DIR="${cand}"
+            break
+        fi
+    done
 fi
 
 if [[ ! -f "${PROPAINTER_ROOT}/inference_propainter.py" ]]; then
@@ -299,6 +351,15 @@ if [[ ! -f "${PROPAINTER_ROOT}/inference_propainter.py" ]]; then
     done
 fi
 
+if [[ "${INPAINT_BACKEND}" == "diffueraser" && "${TRAJ_ONLY}" != "true" && "${RENDER_ONLY}" != "true" ]]; then
+    if [[ ! -f "${DIFFUERASER_ROOT}/diffueraser/diffueraser.py" ]]; then
+        echo "[ERROR] DiffuEraser repo not found: ${DIFFUERASER_ROOT}/diffueraser/diffueraser.py" >&2
+        echo "        Clone DiffuEraser to ${HOME}/preprocess/DiffuEraser or ${DATA_ROOT}/DiffuEraser," >&2
+        echo "        or override via --diffueraser-root <dir>." >&2
+        exit 1
+    fi
+fi
+
 if [[ "${INPAINT_BACKEND}" == "propainter" && "${TRAJ_ONLY}" != "true" && "${RENDER_ONLY}" != "true" ]]; then
     if [[ ! -f "${PROPAINTER_ROOT}/inference_propainter.py" ]]; then
         echo "[ERROR] ProPainter inference script not found: ${PROPAINTER_ROOT}/inference_propainter.py" >&2
@@ -307,10 +368,11 @@ if [[ "${INPAINT_BACKEND}" == "propainter" && "${TRAJ_ONLY}" != "true" && "${REN
     fi
 fi
 
-# Resolve sibling Grounded-SAM-2 directory next to ProPainter if --gsam2-root was not explicitly set.
+# Resolve sibling Grounded-SAM-2 directory next to DiffuEraser / ProPainter if --gsam2-root was not explicitly set.
 if [[ -z "${GSAM2_ROOT}" ]]; then
-    SIBLING_GSAM2="$(dirname "${PROPAINTER_ROOT}")/Grounded-SAM-2"
-    for cand in "${SIBLING_GSAM2}" "${DATA_ROOT}/Grounded-SAM-2" "${HOME}/preprocess/Grounded-SAM-2"; do
+    SIBLING_GSAM2="$(dirname "${DIFFUERASER_ROOT}")/Grounded-SAM-2"
+    SIBLING_GSAM2_PP="$(dirname "${PROPAINTER_ROOT}")/Grounded-SAM-2"
+    for cand in "${SIBLING_GSAM2}" "${SIBLING_GSAM2_PP}" "${DATA_ROOT}/Grounded-SAM-2" "${HOME}/preprocess/Grounded-SAM-2"; do
         if [[ -d "${cand}" ]]; then
             GSAM2_ROOT="${cand}"
             break
@@ -321,10 +383,13 @@ if [[ -z "${GSAM2_ROOT}" ]]; then
     fi
 fi
 
-# Resolve optional sibling MatAnyone / MatAnyone2 directory next to ProPainter if not explicitly set.
+# Resolve optional sibling MatAnyone / MatAnyone2 directory next to DiffuEraser / ProPainter if not explicitly set.
 if [[ "${FG_DECOUPLE}" == "true" && "${NO_MATANYONE}" != "true" && -z "${MATANYONE_ROOT}" ]]; then
+    DE_PARENT="$(dirname "${DIFFUERASER_ROOT}")"
     PP_PARENT="$(dirname "${PROPAINTER_ROOT}")"
     for cand in \
+        "${DE_PARENT}/MatAnyone" \
+        "${DE_PARENT}/MatAnyone2" \
         "${PP_PARENT}/MatAnyone" \
         "${PP_PARENT}/MatAnyone2" \
         "${DATA_ROOT}/MatAnyone" \
@@ -356,6 +421,33 @@ PYTHON_BIN="$(command -v python || command -v python3 || true)"
 if [[ -z "${PYTHON_BIN}" ]]; then
     echo "[ERROR] No python executable found in PATH." >&2
     exit 1
+fi
+
+# ---------- Auto-verify / discover Python environment for DiffuEraser ----------
+if [[ "${INPAINT_BACKEND}" == "diffueraser" && "${TRAJ_ONLY}" != "true" && "${RENDER_ONLY}" != "true" ]]; then
+    if [[ -z "${DIFFUERASER_PYTHON}" ]]; then
+        # Prefer a dedicated isolated `diffueraser` conda env if present, otherwise use active env
+        for env_base in "${CONDA_ENV_SEARCH_ROOT}" "${HOME}/miniconda3/envs" "${HOME}/anaconda3/envs" "/opt/conda/envs"; do
+            [[ -d "${env_base}" ]] || continue
+            cand_py="${env_base}/diffueraser/bin/python"
+            if [[ -x "${cand_py}" ]] && "${cand_py}" -c "import torch, diffusers, peft, scipy, cv2" >/dev/null 2>&1; then
+                DIFFUERASER_PYTHON="${cand_py}"
+                echo "[INFO] Auto-detected isolated DiffuEraser Python at: ${DIFFUERASER_PYTHON}"
+                break
+            fi
+        done
+        if [[ -z "${DIFFUERASER_PYTHON}" ]]; then
+            if "${PYTHON_BIN}" -c "import torch, diffusers, peft, scipy, cv2" >/dev/null 2>&1; then
+                DIFFUERASER_PYTHON="${PYTHON_BIN}"
+            else
+                echo "[ERROR] DiffuEraser requires 'peft' and 'scipy' in the active env (${PYTHON_BIN})." >&2
+                echo "        Install safely WITHOUT touching PyTorch/diffusers/transformers:" >&2
+                echo "          pip install --no-deps peft==0.13.2 && pip install psutil scipy matplotlib" >&2
+                echo "        Or pass an isolated DiffuEraser env via --diffueraser-python /path/to/env/bin/python." >&2
+                exit 1
+            fi
+        fi
+    fi
 fi
 
 # ---------- Auto-verify / discover Python environment for Grounded-SAM-2 ----------
@@ -520,7 +612,12 @@ echo " FG Protect  : $( [[ "${NO_FG_PROTECT}" == "true" ]] && echo "off" || echo
 if [[ -n "${EXTERNAL_TRAJ_PT}" ]]; then
     echo " Resume Traj : ${EXTERNAL_TRAJ_PT}"
 fi
-if [[ "${INPAINT_BACKEND}" == "propainter" ]]; then
+if [[ "${INPAINT_BACKEND}" == "diffueraser" ]]; then
+    echo " DiffuEraser : ${DIFFUERASER_ROOT} (ckpt=${DIFFUERASER_CKPT}, max_size=${DIFFUERASER_MAX_IMG_SIZE}, dilate=${DIFFUERASER_MASK_DILATION}, core=${DIFFUERASER_CHUNK_CORE}, ctx=${DIFFUERASER_CHUNK_CONTEXT}, python=${DIFFUERASER_PYTHON:-auto})"
+    if [[ -n "${DIFFUERASER_WEIGHTS_DIR}" ]]; then
+        echo " DE Weights  : ${DIFFUERASER_WEIGHTS_DIR}"
+    fi
+elif [[ "${INPAINT_BACKEND}" == "propainter" ]]; then
     echo " ProPainter  : ${PROPAINTER_ROOT} (scale=${PROPAINTER_SCALE}, dilate=${PROPAINTER_MASK_DILATE}, core=${PROPAINTER_CHUNK_CORE}, ctx=${PROPAINTER_CHUNK_CONTEXT})"
 fi
 echo " GPU         : ${GPU_ID}"
@@ -612,6 +709,15 @@ TC_CMD=(
     --fg_depth_gap "${FG_DEPTH_GAP}"
     --flying_pixel_thresh "${FLYING_PIXEL_THRESH}"
     --depth_vae_chunk_size "${DEPTH_VAE_CHUNK}"
+    --diffueraser_root "${DIFFUERASER_ROOT}"
+    --diffueraser_ckpt "${DIFFUERASER_CKPT}"
+    --diffueraser_max_img_size "${DIFFUERASER_MAX_IMG_SIZE}"
+    --diffueraser_mask_dilation "${DIFFUERASER_MASK_DILATION}"
+    --diffueraser_subvideo_length "${DIFFUERASER_SUBVIDEO_LEN}"
+    --diffueraser_neighbor_length "${DIFFUERASER_NEIGHBOR_LEN}"
+    --diffueraser_ref_stride "${DIFFUERASER_REF_STRIDE}"
+    --diffueraser_chunk_core "${DIFFUERASER_CHUNK_CORE}"
+    --diffueraser_chunk_context "${DIFFUERASER_CHUNK_CONTEXT}"
     --propainter_root "${PROPAINTER_ROOT}"
     --propainter_scale "${PROPAINTER_SCALE}"
     --propainter_mask_dilate "${PROPAINTER_MASK_DILATE}"
@@ -656,6 +762,15 @@ if [[ "${NO_COLOR_MATCH}" == "true" ]]; then
 fi
 if [[ "${PROPAINTER_FP32}" == "true" ]]; then
     TC_CMD+=(--propainter_fp32)
+fi
+if [[ -n "${DIFFUERASER_PYTHON}" ]]; then
+    TC_CMD+=(--diffueraser_python "${DIFFUERASER_PYTHON}")
+fi
+if [[ -n "${DIFFUERASER_WEIGHTS_DIR}" ]]; then
+    TC_CMD+=(--diffueraser_weights_dir "${DIFFUERASER_WEIGHTS_DIR}")
+fi
+if [[ "${DIFFUERASER_NO_BLEND}" == "true" ]]; then
+    TC_CMD+=(--diffueraser_no_blend)
 fi
 TC_CMD+=(--blend_dilate_px "${BLEND_DILATE}" --blend_feather_px "${BLEND_FEATHER}")
 if [[ "${NO_BLEND}" == "true" ]]; then
@@ -733,6 +848,7 @@ echo "  Trajectory    : ${TRAJ_OUT_DIR}"
 echo "  Blended (HD)  : ${VIDEO_OUT_ROOT}/video_${STAB_TYPE}/gen_blended.mp4"
 if [[ "${FG_DECOUPLE}" == "true" ]]; then
     echo "  Static BG (HD): ${VIDEO_OUT_ROOT}/video_${STAB_TYPE}/bg_clean.mp4"
+    echo "  FG Only (HD)  : ${VIDEO_OUT_ROOT}/video_${STAB_TYPE}/fg_only.mp4"
 fi
 echo "  Raw Inpaint   : ${VIDEO_OUT_ROOT}/video_${STAB_TYPE}/gen.mp4"
 echo "  Compare (HD)  : ${VIDEO_OUT_ROOT}/video_${STAB_TYPE}/viz_blended.mp4"
