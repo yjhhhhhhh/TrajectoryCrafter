@@ -770,9 +770,11 @@ class TrajCrafter:
         resolved_fg_inst_dir = (
             Path(fg_inst_dir_opt).resolve() if fg_inst_dir_opt else pose_data.fg_instance_dir
         )
-        fg_bg_dilate_px = max(0, int(getattr(opts, "fg_bg_dilate_px", 0)))
+        fg_bg_dilate_px = max(0, int(getattr(opts, "fg_bg_dilate_px", 3)))
         fg_shadow_px = max(0, int(getattr(opts, "fg_shadow_px", 0)))
-        do_multiframe_bg_fill = not bool(getattr(opts, "no_multiframe_bg_fill", False))
+        do_multiframe_bg_fill = bool(getattr(opts, "multiframe_bg_fill", False)) and (
+            not bool(getattr(opts, "no_multiframe_bg_fill", False))
+        )
         do_poisson_blend = not bool(getattr(opts, "no_poisson_blend", False))
         fg_matte_radius = max(1, int(getattr(opts, "fg_matte_radius", 2)))
         fg_occl_depth_margin = max(0.0, float(getattr(opts, "fg_occl_depth_margin", 0.25)))
@@ -1329,14 +1331,14 @@ class TrajCrafter:
                     weights_dir=Path(de_weights_opt) if de_weights_opt else None,
                     propainter_weights_fallback=Path(pp_fallback_opt) if pp_fallback_opt else None,
                     ckpt=str(getattr(opts, "diffueraser_ckpt", "4-Step")),
-                    max_img_size=int(getattr(opts, "diffueraser_max_img_size", 960)),
+                    max_img_size=int(getattr(opts, "diffueraser_max_img_size", 1280)),
                     mask_dilate=de_pre_dilate,
                     diffueraser_mask_dilation=de_iter_dilate,
                     fg_depth_gap=fg_depth_gap,
-                    subvideo_length=int(getattr(opts, "diffueraser_subvideo_length", 50)),
+                    subvideo_length=int(getattr(opts, "diffueraser_subvideo_length", 32)),
                     neighbor_length=int(getattr(opts, "diffueraser_neighbor_length", 10)),
                     ref_stride=int(getattr(opts, "diffueraser_ref_stride", 10)),
-                    chunk_core_frames=int(getattr(opts, "diffueraser_chunk_core", 150)),
+                    chunk_core_frames=int(getattr(opts, "diffueraser_chunk_core", 120)),
                     chunk_context_frames=int(getattr(opts, "diffueraser_chunk_context", 16)),
                     fps=out_fps,
                     seed=int(getattr(opts, "seed", 43)),
@@ -1344,6 +1346,7 @@ class TrajCrafter:
                         de_internal_blend
                         and not bool(getattr(opts, "diffueraser_no_blend", False))
                     ),
+                    onion_peel_prior=not bool(getattr(opts, "no_onion_peel_prior", False)),
                     keep_attempts=keep_intermediate,
                 )
                 pp_inpainted, inpaint_meta = run_diffueraser_inpainting(

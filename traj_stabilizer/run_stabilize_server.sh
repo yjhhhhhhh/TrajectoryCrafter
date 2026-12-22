@@ -71,7 +71,7 @@ GSAM2_BOX_THRESH="0.35"
 GSAM2_TEXT_THRESH="0.25"
 GSAM2_MAX_SIDE="0"            # 0 = full original resolution for crisp SAM2 boundaries
 COLMAP_MASK_DILATE="8"
-FG_BG_DILATE="0"              # 0px = exact subject mask only (zero outward background blur)
+FG_BG_DILATE="3"              # 3px = cleanly absorbs 1-2px clothing/white rim into hole mask without over-blurring BG
 FG_SHADOW_PX="0"              # 0px = do not carve extra sidewalk band under shoes by default
 FG_MATTE_RADIUS="2"           # Tight 2px RGB Guided-Filter matting (when MatAnyone is off)
 FG_OCCL_MARGIN="0.25"
@@ -90,14 +90,16 @@ DEPTH_WINDOW_SIZE=""
 DEPTH_OVERLAP=""
 DEPTH_VAE_CHUNK="0"
 DIFFUERASER_CKPT="4-Step"
-DIFFUERASER_MAX_IMG_SIZE="960"
+DIFFUERASER_MAX_IMG_SIZE="1280"
 DIFFUERASER_MASK_DILATION="0"
-DIFFUERASER_SUBVIDEO_LEN="50"
+DIFFUERASER_SUBVIDEO_LEN="32"
 DIFFUERASER_NEIGHBOR_LEN="10"
 DIFFUERASER_REF_STRIDE="10"
-DIFFUERASER_CHUNK_CORE="150"
+DIFFUERASER_CHUNK_CORE="120"
 DIFFUERASER_CHUNK_CONTEXT="16"
 DIFFUERASER_NO_BLEND="false"
+NO_ONION_PEEL_PRIOR="false"
+MULTIFRAME_BG_FILL="false"
 NO_MULTIFRAME_BG_FILL="false"
 NO_POISSON_BLEND="false"
 PROPAINTER_SCALE="1.0"        # Initial ProPainter scale (1.0 = full base res; auto-fallbacks on OOM)
@@ -145,12 +147,14 @@ Options:
   --diffueraser-python <python>   Optional Python binary for DiffuEraser subprocess (default: auto-detect)
   --diffueraser-weights <dir>     Optional DiffuEraser weights root (default: <DiffuEraser>/weights or checkpoints/DiffuEraser)
   --diffueraser-ckpt <preset>     DiffuEraser PCM checkpoint preset (default: 4-Step; auto-falls back to 2-Step)
-  --diffueraser-max-img-size <px> DiffuEraser max_img_size for attempt 1 (default: 960; auto-fallbacks on OOM)
-  --diffueraser-mask-dilation <n> DiffuEraser mask_dilation_iter (default: 0 for zero outward expansion)
-  --diffueraser-chunk-core <n>    Outer chunk core frames for long-video DiffuEraser (default: 150)
+  --diffueraser-max-img-size <px> DiffuEraser max_img_size for attempt 1 (default: 1280 = 1:1 720p; auto-fallbacks on OOM)
+  --diffueraser-mask-dilation <n> DiffuEraser mask_dilation_iter (default: 0 for zero extra outward expansion)
+  --diffueraser-chunk-core <n>    Outer chunk core frames for long-video DiffuEraser (default: 120)
   --diffueraser-chunk-context <n> Symmetric context frames around each DiffuEraser chunk (default: 16)
   --diffueraser-no-blend          Disable DiffuEraser internal Gaussian blending
-  --no-multiframe-bg-fill         Disable multi-frame 3D static background backfill before inpainting
+  --no-onion-peel-prior           Disable 3x3 valid-edge onion-peel prior replacement on optical-flow dead-zones
+  --multiframe-bg-fill            Enable experimental multi-frame 3D static background backfill (default: off)
+  --no-multiframe-bg-fill         Disable multi-frame 3D static background backfill (default)
   --no-poisson-blend              Disable zero-expansion Harmonic/Poisson seamless blending for bg_clean.mp4
   --crop-ratio <float>            Optional center-crop ratio in [0.0, 0.4] before inpainting (default: 0.0)
   --out-max-res <int>             Max long edge for HD warp & output (1280=720p default, 1920=1080p, 0=proc res)
@@ -189,8 +193,8 @@ Options:
   --gsam2-max-side <int>          Max image long edge passed to SAM2 tracker (0=full res default)
   --colmap-mask-dilate <px>       Foreground exclusion dilation (px) for GLOMAP/COLMAP SIFT (default: 8)
   --fg-mask-dir <dir>             Reuse precomputed aligned foreground binary masks (skips SAM2)
-  --fg-bg-dilate <px>             Foreground removal dilation (px) on static BG before warp (default: 2)
-  --fg-shadow-px <px>             Downward foot contact-shadow band in px (0=off, default: 8)
+  --fg-bg-dilate <px>             Foreground removal dilation (px) on static BG before warp (default: 3)
+  --fg-shadow-px <px>             Downward foot contact-shadow band in px (0=off, default: 0)
   --fg-matte-radius <px>          Tight RGB Guided-Filter alpha matting radius (default: 2)
   --fg-occl-margin <float>        Static-in-front-of-dynamic occlusion depth margin (default: 0.25)
   --fg-min-area <float>           Min screen-area ratio to keep a SAM2 subject (default: 0.005)
@@ -238,6 +242,8 @@ while [[ $# -gt 0 ]]; do
         --diffueraser-chunk-core)     DIFFUERASER_CHUNK_CORE="$2"; shift 2 ;;
         --diffueraser-chunk-context)  DIFFUERASER_CHUNK_CONTEXT="$2"; shift 2 ;;
         --diffueraser-no-blend)       DIFFUERASER_NO_BLEND="true"; shift ;;
+        --no-onion-peel-prior)        NO_ONION_PEEL_PRIOR="true"; shift ;;
+        --multiframe-bg-fill)         MULTIFRAME_BG_FILL="true"; shift ;;
         --no-multiframe-bg-fill)      NO_MULTIFRAME_BG_FILL="true"; shift ;;
         --no-poisson-blend)           NO_POISSON_BLEND="true"; shift ;;
         --crop-ratio)                 CROP_RATIO="$2"; shift 2 ;;
@@ -777,6 +783,12 @@ if [[ -n "${DIFFUERASER_WEIGHTS_DIR}" ]]; then
 fi
 if [[ "${DIFFUERASER_NO_BLEND}" == "true" ]]; then
     TC_CMD+=(--diffueraser_no_blend)
+fi
+if [[ "${NO_ONION_PEEL_PRIOR}" == "true" ]]; then
+    TC_CMD+=(--no_onion_peel_prior)
+fi
+if [[ "${MULTIFRAME_BG_FILL}" == "true" ]]; then
+    TC_CMD+=(--multiframe_bg_fill)
 fi
 if [[ "${NO_MULTIFRAME_BG_FILL}" == "true" ]]; then
     TC_CMD+=(--no_multiframe_bg_fill)

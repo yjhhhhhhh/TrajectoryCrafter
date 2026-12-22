@@ -213,6 +213,169 @@ def _prepare_pcm_cwd(diffueraser_root: Path, pcm_weights_dir: Path | None) -> tu
     return tmp_root, tmp_root
 
 
+def onion_peel_3x3_inpaint_bchw(
+    img_bchw: "torch.Tensor",
+    hole_b1hw: "torch.Tensor",
+    *,
+    horiz_weight: float = 2.0,
+    vert_weight: float = 1.0,
+    diag_weight: float = 0.5,
+    max_iters: int | None = None,
+) -> "torch.Tensor":
+    """Strictly outward-from-valid-edge 3x3 non-mask onion-peel fill.
+
+    Starting from the valid exterior (`hole_b1hw < 0.5`):
+    - Each iteration inspects every remaining hole pixel's 3x3 neighborhood.
+    - Pixels whose 3x3 neighbors are all mask stay untouched (stops at mask).
+    - Frontier hole pixels touching >=1 valid (non-mask) neighbor are filled strictly
+      by weighted averaging over their valid (non-mask) 3x3 neighbors only.
+    - Promotes the newly filled 1px frontier ring to valid and repeats until filled.
+
+    Because tall narrow subject holes close from left & right long before distant top-sky
+    boundaries can advance downward, this prevents bright sky colors from bleeding into
+    ground/pavement holes while remaining 100% scale-and-shift invariant (`[-1, 1]` or `[0, 1]`).
+    """
+    import torch
+    import torch.nn.functional as F
+
+    b, c, h, w = img_bchw.shape
+    valid = (hole_b1hw < 0.5).to(device=img_bchw.device, dtype=img_bchw.dtype)
+    if bool((valid > 0.5).all()) or not bool((valid > 0.5).any()):
+        return img_bchw
+
+    k2d = torch.tensor(
+        [
+            [float(diag_weight), float(vert_weight), float(diag_weight)],
+            [float(horiz_weight), 0.0, float(horiz_weight)],
+            [float(diag_weight), float(vert_weight), float(diag_weight)],
+        ],
+        dtype=img_bchw.dtype,
+        device=img_bchw.device,
+    )
+    k_c = k2d.view(1, 1, 3, 3).repeat(c, 1, 1, 1)
+    k_1 = k2d.view(1, 1, 3, 3)
+
+    cur = img_bchw * valid
+    limit = int(max_iters) if max_iters is not None else (max(h, w) + 2)
+    for _ in range(limit):
+        remaining = valid < 0.5
+        if not bool(remaining.any()):
+            break
+        # Zero padding ensures out-of-frame borders contribute weight 0.
+        w_sum = F.conv2d(valid, k_1, padding=1)
+        frontier = remaining & (w_sum > 1e-6)
+        if not bool(frontier.any()):
+            break
+        c_sum = F.conv2d(cur * valid, k_c, padding=1, groups=c)
+        filled_vals = c_sum / w_sum.clamp_min(1e-6)
+        cur = torch.where(frontier.expand_as(cur), filled_vals, cur)
+        valid = torch.where(frontier, torch.ones_like(valid), valid)
+
+    return cur
+
+
+def _install_onion_peel_prior_hook(propainter) -> tuple[object | None, dict[str, int]]:
+    """Attach a non-invasive forward hook to ProPainter's InpaintGenerator so:
+    1. Valid background pixels and optical-flow-propagated real pixels (`updated_masks == 0`)
+       are preserved cleanly without global Transformer sky-bleed contamination;
+    2. Dead-zone hole pixels that optical flow could NOT recover (`updated_masks == 1`) are
+       filled strictly outward-from-valid-edge via `onion_peel_3x3_inpaint_bchw`.
+    """
+    import torch
+
+    stats: dict[str, int] = {
+        "hooked": 0,
+        "calls": 0,
+        "total_hole_px": 0,
+        "flow_filled_px": 0,
+        "onion_filled_px": 0,
+    }
+    gen_model = None
+    for attr in ("model", "inpaint_model", "fix_inpaint_model"):
+        cand = getattr(propainter, attr, None)
+        if isinstance(cand, torch.nn.Module) and hasattr(cand, "img_propagation"):
+            gen_model = cand
+            break
+    if gen_model is None and hasattr(propainter, "__dict__"):
+        for cand in propainter.__dict__.values():
+            if isinstance(cand, torch.nn.Module) and hasattr(cand, "img_propagation"):
+                gen_model = cand
+                break
+    if gen_model is None:
+        return None, stats
+
+    def _forward_hook(_module, inputs, output):
+        if not isinstance(output, torch.Tensor) or output.ndim != 4 or len(inputs) < 4:
+            return output
+        selected_imgs = inputs[0]
+        selected_masks = inputs[2]
+        selected_update_masks = inputs[3]
+        if (
+            not isinstance(selected_imgs, torch.Tensor)
+            or not isinstance(selected_masks, torch.Tensor)
+            or not isinstance(selected_update_masks, torch.Tensor)
+            or selected_imgs.ndim != 5
+        ):
+            return output
+
+        bsz, t_sel, ch, h, w = selected_imgs.shape
+        if ch != output.shape[1] or (h, w) != tuple(output.shape[-2:]):
+            return output
+        if len(inputs) >= 5 and isinstance(inputs[4], int):
+            l_t = int(inputs[4])
+        else:
+            if output.shape[0] % max(bsz, 1) != 0:
+                return output
+            l_t = output.shape[0] // bsz
+        if l_t <= 0 or l_t > t_sel or bsz * l_t != output.shape[0]:
+            return output
+
+        loc_imgs = (
+            selected_imgs[:, :l_t]
+            .reshape(bsz * l_t, ch, h, w)
+            .to(device=output.device, dtype=output.dtype)
+        )
+        loc_masks = (
+            selected_masks[:, :l_t]
+            .reshape(bsz * l_t, 1, h, w)
+            .to(device=output.device, dtype=output.dtype)
+        )
+        loc_upd = (
+            selected_update_masks[:, :l_t]
+            .reshape(bsz * l_t, 1, h, w)
+            .to(device=output.device, dtype=output.dtype)
+        )
+
+        orig_hole = loc_masks > 0.5
+        dead_zone = orig_hole & (loc_upd > 0.5)
+        flow_filled = orig_hole & (~dead_zone)
+
+        stats["calls"] += 1
+        stats["total_hole_px"] += int(orig_hole.sum().item())
+        stats["flow_filled_px"] += int(flow_filled.sum().item())
+        stats["onion_filled_px"] += int(dead_zone.sum().item())
+
+        if not bool(dead_zone.any()):
+            return output
+
+        # Grow dead-zone strictly outward from valid original + flow-propagated pixels (`loc_imgs`)
+        # so global Transformer sky-bleed cannot contaminate either dead-zone or adjacent flow pixels.
+        onion_filled = onion_peel_3x3_inpaint_bchw(
+            loc_imgs,
+            dead_zone.to(dtype=loc_imgs.dtype),
+            horiz_weight=2.0,
+            vert_weight=1.0,
+            diag_weight=0.5,
+        )
+        # Keep pure optical-flow-propagated real pixels on `flow_filled` and 3x3 onion-peel
+        # pixels on `dead_zone`; keep `output` outside `orig_hole` (unused by ProPainter mask paste).
+        return torch.where(orig_hole.expand_as(output), onion_filled, output)
+
+    handle = gen_model.register_forward_hook(_forward_hook)
+    stats["hooked"] = 1
+    return handle, stats
+
+
 def parse_args() -> argparse.Namespace:
     p = argparse.ArgumentParser(description="DiffuEraser chunked inference worker")
     p.add_argument("--diffueraser_root", type=str, required=True)
@@ -231,6 +394,7 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--fps", type=int, default=25)
     p.add_argument("--seed", type=int, default=42)
     p.add_argument("--no_blend", action="store_true", default=False)
+    p.add_argument("--no_onion_peel_prior", action="store_true", default=False)
     return p.parse_args()
 
 
@@ -273,6 +437,16 @@ def main() -> None:
             flush=True,
         )
         propainter = pp_mod.Propainter(args.propainter_model_dir, device=device)
+        onion_handle = None
+        onion_stats: dict[str, int] = {"hooked": 0}
+        if not bool(args.no_onion_peel_prior):
+            onion_handle, onion_stats = _install_onion_peel_prior_hook(propainter)
+            if onion_stats.get("hooked"):
+                print(
+                    "[DiffuEraserWorker] Installed 3x3 valid-edge onion-peel prior hook for "
+                    "optical-flow dead-zone holes.",
+                    flush=True,
+                )
         for ch in chunks:
             n_f = int(ch["num_frames"])
             vid_len_sec = int(math.ceil(float(n_f) / float(max(1, args.fps)))) + 2
@@ -294,12 +468,23 @@ def main() -> None:
             )
             torch.cuda.empty_cache()
 
+        if onion_handle is not None:
+            onion_handle.remove()
+            tot_h = max(1, int(onion_stats.get("total_hole_px", 0)))
+            fl_pct = 100.0 * float(onion_stats.get("flow_filled_px", 0)) / float(tot_h)
+            on_pct = 100.0 * float(onion_stats.get("onion_filled_px", 0)) / float(tot_h)
+            print(
+                f"[DiffuEraserWorker] 3x3 onion-peel prior summary: windows={onion_stats.get('calls', 0)}, "
+                f"flow_filled={fl_pct:.1f}%, onion_peel_deadzone={on_pct:.1f}%.",
+                flush=True,
+            )
+
         del propainter
         gc.collect()
         torch.cuda.empty_cache()
 
         # ---------------- Stage 2: DiffuEraser diffusion for all chunks ----------------
-        # Auto-fallback from 4-Step / 8-Step -> 2-Step if only 2-step PCM file is downloaded.
+        # Auto-fallback along ["4-Step", "2-Step"] if requested PCM file is not downloaded.
         eff_ckpt = str(args.ckpt)
         eff_guidance: float | None = None
         if hasattr(de_mod, "checkpoints") and eff_ckpt in de_mod.checkpoints:
@@ -307,16 +492,19 @@ def main() -> None:
             ckpt_fname = ckpt_info[0].format("sd15")
             pcm_file = Path("weights/PCM_Weights/sd15") / ckpt_fname
             if not pcm_file.is_file():
-                fb_ckpt = "2-Step"
-                fb_file = Path("weights/PCM_Weights/sd15") / de_mod.checkpoints[fb_ckpt][0].format("sd15")
-                if eff_ckpt != fb_ckpt and fb_file.is_file():
-                    print(
-                        f"[DiffuEraserWorker] [WARN] Requested ckpt '{eff_ckpt}' ({ckpt_fname}) not found "
-                        f"in weights/PCM_Weights/sd15/; falling back cleanly to '{fb_ckpt}'.",
-                        flush=True,
-                    )
-                    eff_ckpt = fb_ckpt
-                    ckpt_info = de_mod.checkpoints[eff_ckpt]
+                for fb_ckpt in ("4-Step", "2-Step"):
+                    if fb_ckpt == eff_ckpt or fb_ckpt not in de_mod.checkpoints:
+                        continue
+                    fb_file = Path("weights/PCM_Weights/sd15") / de_mod.checkpoints[fb_ckpt][0].format("sd15")
+                    if fb_file.is_file():
+                        print(
+                            f"[DiffuEraserWorker] [WARN] Requested ckpt '{eff_ckpt}' ({ckpt_fname}) not found "
+                            f"in weights/PCM_Weights/sd15/; falling back cleanly to '{fb_ckpt}'.",
+                            flush=True,
+                        )
+                        eff_ckpt = fb_ckpt
+                        ckpt_info = de_mod.checkpoints[eff_ckpt]
+                        break
             # Respect non-zero guidance_scale for "Normal CFG ..." presets (upstream hardcodes 0 in __init__).
             if len(ckpt_info) >= 3 and float(ckpt_info[2]) > 0.0:
                 eff_guidance = float(ckpt_info[2])

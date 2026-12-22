@@ -381,20 +381,20 @@ def get_parser():
     parser.add_argument(
         '--diffueraser_max_img_size',
         type=int,
-        default=960,
-        help='DiffuEraser max_img_size long edge for attempt 1 (default: 960, ~20GB VRAM on 24GB GPU; auto-falls back on OOM)',
+        default=1280,
+        help='DiffuEraser max_img_size long edge for attempt 1 (default: 1280 = 1:1 native 720p; auto-falls back to 960/768/640/512 on OOM)',
     )
     parser.add_argument(
         '--diffueraser_mask_dilation',
         type=int,
         default=0,
-        help='DiffuEraser mask_dilation_iter (default: 0 for zero outward expansion into real background)',
+        help='DiffuEraser mask_dilation_iter (default: 0 for zero extra outward expansion beyond fg_bg_dilate_px)',
     )
     parser.add_argument(
         '--diffueraser_subvideo_length',
         type=int,
-        default=50,
-        help='DiffuEraser ProPainter-prior subvideo_length for attempt 1 (default: 50)',
+        default=32,
+        help='DiffuEraser ProPainter-prior subvideo_length for attempt 1 (default: 32 for 1280p on 24GB GPU)',
     )
     parser.add_argument(
         '--diffueraser_neighbor_length',
@@ -411,8 +411,8 @@ def get_parser():
     parser.add_argument(
         '--diffueraser_chunk_core',
         type=int,
-        default=150,
-        help='Outer chunk core frame count for long-video DiffuEraser inference (default: 150)',
+        default=120,
+        help='Outer chunk core frame count for long-video DiffuEraser inference (default: 120)',
     )
     parser.add_argument(
         '--diffueraser_chunk_context',
@@ -427,10 +427,22 @@ def get_parser():
         help='Disable DiffuEraser internal 21x21 Gaussian mask blending (forced off when fg_decouple is active)',
     )
     parser.add_argument(
+        '--no_onion_peel_prior',
+        action='store_true',
+        default=False,
+        help='Disable 3x3 valid-edge onion-peel prior replacement on ProPainter optical-flow dead-zones',
+    )
+    parser.add_argument(
+        '--multiframe_bg_fill',
+        action='store_true',
+        default=False,
+        help='Opt-in experimental multi-frame 3D depth backfill before inpainting (default: off to avoid depth-parallax seams)',
+    )
+    parser.add_argument(
         '--no_multiframe_bg_fill',
         action='store_true',
         default=False,
-        help='Disable multi-frame 3D temporal static background backfill before inpainting',
+        help='Explicitly disable multi-frame 3D temporal static background backfill (already off by default)',
     )
     parser.add_argument(
         '--no_poisson_blend',
@@ -525,8 +537,8 @@ def get_parser():
     parser.add_argument(
         '--fg_bg_dilate_px',
         type=int,
-        default=0,
-        help='Dilation radius (px) around foreground mask removed from static background before warping/inpainting (default: 0 = exact subject only)',
+        default=3,
+        help='Dilation radius (px) around foreground mask removed from static background before warping/inpainting (default: 3 = removes 1-2px clothing/white fringe into hole mask)',
     )
     parser.add_argument(
         '--fg_shadow_px',

@@ -584,7 +584,7 @@ for idx, _ in enumerate(frames):
         self.assertIn('SFM_BACKEND="colmap-global"', sh_text)
         self.assertIn('FG_PROMPT="person"', sh_text)
         self.assertIn('FG_DECOUPLE="true"', sh_text)
-        self.assertIn('FG_BG_DILATE="0"', sh_text)
+        self.assertIn('FG_BG_DILATE="3"', sh_text)
         self.assertIn('GSAM2_MAX_SIDE="0"', sh_text)
 
         bash_exe = shutil.which("bash")
@@ -634,7 +634,7 @@ for idx, _ in enumerate(frames):
             inf = importlib.import_module("inference")
             defaults = inf.get_parser().parse_args([])
             self.assertFalse(defaults.no_fg_decouple)
-            self.assertEqual(defaults.fg_bg_dilate_px, 0)
+            self.assertEqual(defaults.fg_bg_dilate_px, 3)
             self.assertEqual(defaults.fg_shadow_px, 0)
             self.assertEqual(defaults.fg_matte_radius, 2)
             self.assertAlmostEqual(defaults.fg_min_area_ratio, 0.005)

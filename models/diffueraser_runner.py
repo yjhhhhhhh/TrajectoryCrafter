@@ -49,18 +49,19 @@ class DiffuEraserRunConfig:
     weights_dir: Path | None = None
     propainter_weights_fallback: Path | None = None
     ckpt: str = "4-Step"
-    max_img_size: int = 960
+    max_img_size: int = 1280
     mask_dilate: int = 0
     diffueraser_mask_dilation: int = 0
     fg_depth_gap: float = 0.18
-    subvideo_length: int = 50
+    subvideo_length: int = 32
     neighbor_length: int = 10
     ref_stride: int = 10
-    chunk_core_frames: int = 150
+    chunk_core_frames: int = 120
     chunk_context_frames: int = 16
     fps: float = 30.0
     seed: int = 42
     blended: bool = False
+    onion_peel_prior: bool = True
     keep_attempts: bool = False
     retry_settings: list[tuple[int, int, int, int]] | None = None
 
@@ -126,6 +127,7 @@ def build_diffueraser_retry_schedule(
         rs0 = max(2, int(cfg.ref_stride))
         raw = [
             (m0, sv0, nb0, rs0),
+            (min(m0, 960), min(sv0, 40), min(nb0, 10), max(rs0, 10)),
             (min(m0, 768), min(sv0, 30), min(nb0, 8), max(rs0, 12)),
             (min(m0, 640), min(sv0, 24), min(nb0, 6), max(rs0, 14)),
             (min(m0, 512), min(sv0, 16), min(nb0, 6), max(rs0, 16)),
@@ -598,6 +600,16 @@ def run_diffueraser_inpainting(
         manifest_entries: list[dict[str, Any]] = []
         active_chunks: list[tuple[ChunkSpec, Path, int]] = []
 
+        # Cap chunk input video size to current attempt's `max_sz` so BOTH Stage 1 ProPainter
+        # and Stage 2 DiffuEraser actually downscale cleanly on OOM fallback attempts.
+        base_long = max(base_w, base_h)
+        if base_long > max_sz:
+            s_att = float(max_sz) / float(base_long)
+            att_w = round_multiple_of_8(base_w * s_att)
+            att_h = round_multiple_of_8(base_h * s_att)
+        else:
+            att_w, att_h = base_w, base_h
+
         for chunk in chunks:
             if not bool((de_masks[chunk.core_start : chunk.core_end] > 127).any()):
                 src_slice = torch.from_numpy(
@@ -620,6 +632,27 @@ def run_diffueraser_inpainting(
 
             vid_slice = base_rgb_u8[chunk.work_start : chunk.work_end]
             msk_slice_gray = de_masks[chunk.work_start : chunk.work_end]
+            if (att_w, att_h) != (base_w, base_h):
+                vid_slice = np.stack(
+                    [
+                        np.asarray(
+                            Image.fromarray(f).resize((att_w, att_h), Image.Resampling.BICUBIC),
+                            dtype=np.uint8,
+                        )
+                        for f in vid_slice
+                    ],
+                    axis=0,
+                )
+                msk_slice_gray = np.stack(
+                    [
+                        np.asarray(
+                            Image.fromarray(m).resize((att_w, att_h), Image.Resampling.NEAREST),
+                            dtype=np.uint8,
+                        )
+                        for m in msk_slice_gray
+                    ],
+                    axis=0,
+                )
             pad_tail = max(0, MIN_DIFFUERASER_CHUNK_FRAMES - vid_slice.shape[0])
             if pad_tail > 0:
                 vid_slice = np.concatenate(
@@ -703,6 +736,8 @@ def run_diffueraser_inpainting(
         ]
         if not cfg.blended:
             cmd.append("--no_blend")
+        if not cfg.onion_peel_prior:
+            cmd.append("--no_onion_peel_prior")
 
         rc, stdout = _run_streaming_subprocess(cmd, cwd=root)
         (attempt_dir / "diffueraser.log").write_text(stdout, encoding="utf-8")
@@ -794,6 +829,7 @@ def run_diffueraser_inpainting(
                 "neighbor_length": neigh_len,
                 "ref_stride": ref_stride,
                 "blended": bool(cfg.blended),
+                "onion_peel_prior": bool(cfg.onion_peel_prior),
                 "chunk_core_frames": int(cfg.chunk_core_frames),
                 "chunk_context_frames": int(cfg.chunk_context_frames),
                 "num_chunks": len(chunks),

@@ -1528,6 +1528,29 @@ def harmonic_poisson_blend_batch(
 
     delta = delta.clamp(-float(max_delta), float(max_delta))
     inpaint_seamless = (inpaint_rgb_bchw + delta).clamp(0.0, 1.0)
+
+    # Subtle hole-interior camera micro-grain matching (strictly inside `hole_b`;
+    # 0 pixels outside the hole are touched) so smooth VAE textures match real sensor grain.
+    ring_ext = (F.max_pool2d(hole_b.float(), kernel_size=25, stride=1, padding=12) > 0.5) & valid_b
+    if bool(ring_ext.any()):
+        blur_v = F.avg_pool2d(F.pad(valid_rgb_bchw, (1, 1, 1, 1), mode="replicate"), 3, stride=1)
+        blur_i = F.avg_pool2d(F.pad(inpaint_seamless, (1, 1, 1, 1), mode="replicate"), 3, stride=1)
+        hf_v = (valid_rgb_bchw - blur_v).mean(dim=1, keepdim=True)
+        hf_i = (inpaint_seamless - blur_i).mean(dim=1, keepdim=True)
+        std_v = hf_v[ring_ext].std().clamp(0.0, 0.03) if int(ring_ext.sum().item()) >= 32 else torch.tensor(0.0, device=valid_rgb_bchw.device)
+        std_i = hf_i[hole_b].std().clamp(0.0, 0.03) if int(hole_b.sum().item()) >= 32 else torch.tensor(0.0, device=valid_rgb_bchw.device)
+        grain_amp = (std_v - std_i).clamp(0.0, 0.012)
+        if float(grain_amp.item()) > 1e-4:
+            gen = torch.Generator(device=valid_rgb_bchw.device)
+            gen.manual_seed(1337)
+            noise = torch.randn(
+                (valid_rgb_bchw.shape[0], 1, valid_rgb_bchw.shape[2], valid_rgb_bchw.shape[3]),
+                generator=gen,
+                device=valid_rgb_bchw.device,
+                dtype=valid_rgb_bchw.dtype,
+            )
+            inpaint_seamless = (inpaint_seamless + noise * grain_amp).clamp(0.0, 1.0)
+
     return torch.where(valid_b.expand_as(valid_rgb_bchw), valid_rgb_bchw, inpaint_seamless).clamp(
         0.0, 1.0
     )

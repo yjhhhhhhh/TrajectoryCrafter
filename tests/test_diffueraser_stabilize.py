@@ -596,13 +596,16 @@ class TestDiffuEraserStabilize(unittest.TestCase):
             defaults = parser.parse_args([])
             self.assertEqual(defaults.inpaint_backend, "diffueraser")
             self.assertEqual(defaults.diffueraser_ckpt, "4-Step")
-            self.assertEqual(defaults.diffueraser_max_img_size, 960)
+            self.assertEqual(defaults.diffueraser_max_img_size, 1280)
             self.assertEqual(defaults.diffueraser_mask_dilation, 0)
-            self.assertEqual(defaults.diffueraser_chunk_core, 150)
+            self.assertEqual(defaults.diffueraser_subvideo_length, 32)
+            self.assertEqual(defaults.diffueraser_chunk_core, 120)
             self.assertEqual(defaults.diffueraser_chunk_context, 16)
-            self.assertEqual(defaults.fg_bg_dilate_px, 0)
+            self.assertEqual(defaults.fg_bg_dilate_px, 3)
             self.assertEqual(defaults.fg_shadow_px, 0)
             self.assertFalse(defaults.diffueraser_no_blend)
+            self.assertFalse(defaults.no_onion_peel_prior)
+            self.assertFalse(defaults.multiframe_bg_fill)
             self.assertFalse(defaults.no_multiframe_bg_fill)
             self.assertFalse(defaults.no_poisson_blend)
 
@@ -618,13 +621,15 @@ class TestDiffuEraserStabilize(unittest.TestCase):
                 "--diffueraser_chunk_core", "120",
                 "--diffueraser_chunk_context", "12",
                 "--diffueraser_no_blend",
-                "--no_multiframe_bg_fill",
+                "--no_onion_peel_prior",
+                "--multiframe_bg_fill",
                 "--no_poisson_blend",
             ])
             self.assertEqual(custom.diffueraser_ckpt, "8-Step")
             self.assertEqual(custom.diffueraser_max_img_size, 768)
             self.assertTrue(custom.diffueraser_no_blend)
-            self.assertTrue(custom.no_multiframe_bg_fill)
+            self.assertTrue(custom.no_onion_peel_prior)
+            self.assertTrue(custom.multiframe_bg_fill)
             self.assertTrue(custom.no_poisson_blend)
         finally:
             sys.modules.pop("inference", None)
@@ -855,6 +860,110 @@ class TestDiffuEraserStabilize(unittest.TestCase):
         init_de = [r for r in records if r["event"] == "init_diffueraser"]
         self.assertEqual(len(init_de), 1)
         self.assertEqual(init_de[0]["ckpt"], "2-Step")
+
+    # ------------------------------------------------------------------
+    # 12. Strictly 3x3 valid-edge onion-peel fill blocks sky bleed & stops at mask
+    # ------------------------------------------------------------------
+    def test_onion_peel_3x3_blocks_sky_bleed_and_stops_at_mask(self) -> None:
+        from models.diffueraser_worker import onion_peel_3x3_inpaint_bchw
+
+        h, w = 128, 96
+        # Top y < 22: bright overcast sky (230/255); below y >= 22: grey sidewalk (140/255)
+        img_01 = torch.full((1, 3, h, w), 140.0 / 255.0, dtype=torch.float32)
+        img_01[:, :, :22, :] = 230.0 / 255.0
+
+        # Tall narrow person-shaped hole touching the bright sky at y=22..112, x=30..66 (width=36, height=90)
+        hole = torch.zeros((1, 1, h, w), dtype=torch.float32)
+        hole[:, :, 22:112, 30:66] = 1.0
+        img_masked = img_01 * (1.0 - hole)  # 0 inside hole
+
+        # 1) Single-step check (max_iters=1): ONLY immediate 1px frontier touching valid pixels
+        #    is filled; interior pixels whose 3x3 neighborhood is all mask stay strictly untouched (0.0).
+        step1 = onion_peel_3x3_inpaint_bchw(img_masked, hole, max_iters=1)
+        self.assertAlmostEqual(float(step1[0, 0, 60, 30].item()), 140.0 / 255.0, places=3)
+        self.assertAlmostEqual(float(step1[0, 0, 60, 65].item()), 140.0 / 255.0, places=3)
+        self.assertEqual(float(step1[0, 0, 60, 48].item()), 0.0)
+        self.assertEqual(float(step1[0, 0, 60, 31].item()), 0.0)
+
+        # 2) Full convergence check: torso/legs center (y=60..105, x=30..66) MUST match
+        #    grey sidewalk (~140/255), NOT bright sky (>160/255)!
+        full_01 = onion_peel_3x3_inpaint_bchw(img_masked, hole)
+        torso_vals = full_01[0, :, 60:105, 30:66] * 255.0
+        self.assertAlmostEqual(float(torso_vals.mean().item()), 140.0, delta=1.5)
+        self.assertLess(float(torso_vals.max().item()), 145.0)
+        # Exterior valid pixels must remain bit-exact untouched
+        self.assertEqual(float((full_01 - img_01).abs()[:, :, :, :30].max().item()), 0.0)
+
+        # 3) Scale-and-shift invariance in ProPainter's [-1, 1] range
+        img_m11 = img_01 * 2.0 - 1.0
+        full_m11 = onion_peel_3x3_inpaint_bchw(img_m11 * (1.0 - hole), hole)
+        torso_m11_255 = ((full_m11[0, :, 60:105, 30:66] + 1.0) * 127.5)
+        self.assertAlmostEqual(float(torso_m11_255.mean().item()), 140.0, delta=1.5)
+
+    # ------------------------------------------------------------------
+    # 13. ProPainter forward hook replaces dead-zone Transformer sky bleed cleanly
+    # ------------------------------------------------------------------
+    def test_onion_peel_prior_hook_replaces_deadzone_keeps_flow_pixels(self) -> None:
+        from models.diffueraser_worker import _install_onion_peel_prior_hook
+
+        class DummyInpaintGenerator(torch.nn.Module):
+            def img_propagation(self, *args, **kwargs):
+                return args[0], args[2]
+
+            def forward(self, masked_frames, completed_flows, masks, masks_updated, num_local_frames):
+                # Simulate ProPainter global Transformer polluting the entire hole with milky-white (+0.7 ≈ 217/255)
+                b, _, c, h, w = masked_frames.shape
+                loc = masked_frames[:, :num_local_frames].reshape(b * num_local_frames, c, h, w)
+                loc_m = masks[:, :num_local_frames].reshape(b * num_local_frames, 1, h, w)
+                white_polluted = torch.full_like(loc, 0.70)
+                return torch.where(loc_m > 0.5, white_polluted, loc)
+
+        class DummyPropainter:
+            def __init__(self) -> None:
+                self.model = DummyInpaintGenerator()
+
+        pp = DummyPropainter()
+        handle, stats = _install_onion_peel_prior_hook(pp)
+        self.assertIsNotNone(handle)
+        self.assertEqual(stats["hooked"], 1)
+
+        try:
+            b, t_sel, l_t, h, w = 1, 4, 2, 96, 80
+            sidewalk_m11 = (140.0 / 255.0) * 2.0 - 1.0
+            sky_m11 = (230.0 / 255.0) * 2.0 - 1.0
+            flow_tile_m11 = (128.0 / 255.0) * 2.0 - 1.0  # distinct crisp optical-flow-recovered ground
+
+            selected_imgs = torch.full((b, t_sel, 3, h, w), sidewalk_m11, dtype=torch.float32)
+            selected_imgs[:, :, :, :16, :] = sky_m11
+
+            # Original person hole: y=16..88, x=24..56
+            selected_masks = torch.zeros((b, t_sel, 1, h, w), dtype=torch.float32)
+            selected_masks[:, :, :, 16:88, 24:56] = 1.0
+
+            # Flow succeeded on outer 4px rim (x=24..28 and x=52..56); failed on inner dead-zone (x=28..52)
+            selected_update_masks = torch.zeros_like(selected_masks)
+            selected_update_masks[:, :, :, 16:88, 28:52] = 1.0
+            flow_rim = (selected_masks > 0.5) & (selected_update_masks < 0.5)
+            selected_imgs = torch.where(flow_rim.expand_as(selected_imgs), torch.full_like(selected_imgs, flow_tile_m11), selected_imgs)
+            selected_imgs = torch.where((selected_update_masks > 0.5).expand_as(selected_imgs), torch.zeros_like(selected_imgs), selected_imgs)
+
+            out = pp.model(selected_imgs, None, selected_masks, selected_update_masks, l_t)
+            self.assertEqual(tuple(out.shape), (b * l_t, 3, h, w))
+            self.assertEqual(stats["calls"], 1)
+            self.assertGreater(stats["flow_filled_px"], 0)
+            self.assertGreater(stats["onion_filled_px"], 0)
+
+            out_255 = (out + 1.0) * 127.5
+            # 1) Optical-flow-recovered rim MUST keep crisp flow pixel (~128), NOT white Transformer (+217)!
+            rim_mean = float(out_255[0, :, 45:75, 25:27].mean().item())
+            self.assertAlmostEqual(rim_mean, 128.0, delta=1.5)
+            # 2) Dead-zone torso MUST be filled via 3x3 onion-peel from flow/sidewalk (~128), NOT white (+217)!
+            dead_mean = float(out_255[0, :, 50:80, 32:48].mean().item())
+            self.assertAlmostEqual(dead_mean, 128.0, delta=2.0)
+            self.assertLess(dead_mean, 140.0)
+        finally:
+            if handle is not None:
+                handle.remove()
 
 
 if __name__ == "__main__":
