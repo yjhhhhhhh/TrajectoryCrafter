@@ -764,17 +764,21 @@ class Warper:
         return camera_intrinsics
 
     @staticmethod
-    def get_device(device: str):
+    def get_device(device):
         """
-        Returns torch device object
-        :param device: cpu/gpu0/gpu1
-        :return:
+        Returns torch device object.
+        Supports 'cpu', 'gpu0'/'gpu1', 'cuda'/'cuda:0', or torch.device.
         """
-        if device == 'cpu':
-            device = torch.device('cpu')
-        elif device.startswith('gpu') and torch.cuda.is_available():
-            gpu_num = int(device[3:])
-            device = torch.device(f'cuda:{gpu_num}')
-        else:
-            device = torch.device('cpu')
-        return device
+        if isinstance(device, torch.device):
+            if device.type == 'cuda' and not torch.cuda.is_available():
+                return torch.device('cpu')
+            return device
+        dev_str = str(device).strip().lower()
+        if dev_str == 'cpu':
+            return torch.device('cpu')
+        if dev_str.startswith('cuda') and torch.cuda.is_available():
+            return torch.device(dev_str)
+        if dev_str.startswith('gpu') and torch.cuda.is_available():
+            gpu_num = int(dev_str[3:]) if len(dev_str) > 3 else 0
+            return torch.device(f'cuda:{gpu_num}')
+        return torch.device('cpu')

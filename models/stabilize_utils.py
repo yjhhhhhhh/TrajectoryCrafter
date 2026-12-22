@@ -1803,9 +1803,9 @@ def aggregate_multiframe_static_background(
                     return_depth=True,
                     bicubic_refine=True,
                 )
-                donor_rgb = ((w_frame_m11 + 1.0) * 0.5).clamp(0.0, 1.0)
-                donor_val = w_mask_j > 0.5
-                donor_dep = w_dep_j
+                donor_rgb = ((w_frame_m11.to(dev) + 1.0) * 0.5).clamp(0.0, 1.0)
+                donor_val = w_mask_j.to(dev) > 0.5
+                donor_dep = w_dep_j.to(dev) if w_dep_j is not None else None
             else:
                 donor_rgb, w_mask_j = warp_frame_homography_bicubic(
                     f_j_01, ps_j, pt_i, k_j, value_range=(0.0, 1.0)

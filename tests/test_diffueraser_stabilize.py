@@ -708,6 +708,12 @@ class TestDiffuEraserStabilize(unittest.TestCase):
             self.assertFalse(bool(torch.isnan(w_behind).any()))
             self.assertFalse(bool(torch.isnan(d_behind).any()))
             self.assertEqual(float(m_behind.sum().item()), 0.0)
+
+            # Verify Warper.get_device supports both 'cuda:0' and 'gpu0' without silent CPU fallback
+            expected_cuda = torch.device("cuda:0") if torch.cuda.is_available() else torch.device("cpu")
+            self.assertEqual(utils_mod.Warper.get_device("cuda:0"), expected_cuda)
+            self.assertEqual(utils_mod.Warper.get_device("gpu0"), expected_cuda)
+            self.assertEqual(utils_mod.Warper.get_device("cpu"), torch.device("cpu"))
         finally:
             sys.modules.pop("models.utils", None)
             for mod_name in stubs_added:
