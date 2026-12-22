@@ -50,7 +50,10 @@ from models.diffueraser_runner import (
     run_diffueraser_inpainting,
 )
 from models.stabilize_utils import (
+    aggregate_multiframe_static_background,
+    blend_warped_with_inpaint,
     estimate_smoothed_foreground_depths,
+    harmonic_poisson_blend_batch,
     warp_and_composite_foreground_layer,
 )
 
@@ -136,6 +139,13 @@ import torch
 
 class UNetMotionModel:
     pass
+
+
+checkpoints = {
+    "2-Step": ["pcm_{}_smallcfg_2step_converted.safetensors", 2, 0.0],
+    "4-Step": ["pcm_{}_smallcfg_4step_converted.safetensors", 4, 0.0],
+    "Normal CFG 4-Step": ["pcm_{}_normalcfg_4step_converted.safetensors", 4, 7.5],
+}
 
 
 def read_mask(validation_mask, fps, n_total_frames, img_size, mask_dilation_iter, frames):
@@ -249,6 +259,7 @@ class DiffuEraser:
                 "num_frames": n_f,
                 "max_img_size": max_img_size,
                 "mask_dilation_iter": mask_dilation_iter,
+                "guidance_scale": guidance_scale,
                 "blended": blended,
             })
             p.write_text(json.dumps(data), encoding="utf-8")
@@ -269,8 +280,15 @@ def _create_mock_diffueraser_repo(base_dir: Path, external_weights: bool = False
     for sub in ("diffuEraser", "stable-diffusion-v1-5", "sd-vae-ft-mse", "PCM_Weights", "propainter"):
         d = w_root / sub
         d.mkdir(parents=True, exist_ok=True)
-        fname = "ProPainter.pth" if sub == "propainter" else "dummy.txt"
-        (d / fname).write_text("ok", encoding="utf-8")
+        if sub == "PCM_Weights":
+            sd15 = d / "sd15"
+            sd15.mkdir(parents=True, exist_ok=True)
+            (sd15 / "pcm_sd15_smallcfg_2step_converted.safetensors").write_text("ok", encoding="utf-8")
+            (sd15 / "pcm_sd15_smallcfg_4step_converted.safetensors").write_text("ok", encoding="utf-8")
+            (sd15 / "pcm_sd15_normalcfg_4step_converted.safetensors").write_text("ok", encoding="utf-8")
+        else:
+            fname = "ProPainter.pth" if sub == "propainter" else "dummy.txt"
+            (d / fname).write_text("ok", encoding="utf-8")
     return root, w_root
 
 
@@ -577,12 +595,16 @@ class TestDiffuEraserStabilize(unittest.TestCase):
             parser = inf.get_parser()
             defaults = parser.parse_args([])
             self.assertEqual(defaults.inpaint_backend, "diffueraser")
-            self.assertEqual(defaults.diffueraser_ckpt, "2-Step")
+            self.assertEqual(defaults.diffueraser_ckpt, "4-Step")
             self.assertEqual(defaults.diffueraser_max_img_size, 960)
-            self.assertEqual(defaults.diffueraser_mask_dilation, 4)
+            self.assertEqual(defaults.diffueraser_mask_dilation, 0)
             self.assertEqual(defaults.diffueraser_chunk_core, 150)
             self.assertEqual(defaults.diffueraser_chunk_context, 16)
+            self.assertEqual(defaults.fg_bg_dilate_px, 0)
+            self.assertEqual(defaults.fg_shadow_px, 0)
             self.assertFalse(defaults.diffueraser_no_blend)
+            self.assertFalse(defaults.no_multiframe_bg_fill)
+            self.assertFalse(defaults.no_poisson_blend)
 
             custom = parser.parse_args([
                 "--mode", "stabilize",
@@ -590,22 +612,243 @@ class TestDiffuEraserStabilize(unittest.TestCase):
                 "--diffueraser_root", "/tmp/DiffuEraser",
                 "--diffueraser_python", "/tmp/py",
                 "--diffueraser_weights_dir", "/tmp/weights",
-                "--diffueraser_ckpt", "4-Step",
+                "--diffueraser_ckpt", "8-Step",
                 "--diffueraser_max_img_size", "768",
                 "--diffueraser_mask_dilation", "2",
                 "--diffueraser_chunk_core", "120",
                 "--diffueraser_chunk_context", "12",
                 "--diffueraser_no_blend",
+                "--no_multiframe_bg_fill",
+                "--no_poisson_blend",
             ])
-            self.assertEqual(custom.diffueraser_ckpt, "4-Step")
+            self.assertEqual(custom.diffueraser_ckpt, "8-Step")
             self.assertEqual(custom.diffueraser_max_img_size, 768)
             self.assertTrue(custom.diffueraser_no_blend)
+            self.assertTrue(custom.no_multiframe_bg_fill)
+            self.assertTrue(custom.no_poisson_blend)
         finally:
             sys.modules.pop("inference", None)
             if prev_demo is None:
                 sys.modules.pop("demo", None)
             else:
                 sys.modules["demo"] = prev_demo
+
+    # ------------------------------------------------------------------
+    # 8. Method 3: Zero Gibbs white ringing across carved FG mask in _backward_bicubic_refine
+    # ------------------------------------------------------------------
+    def test_bicubic_no_gibbs_white_ringing_across_fg_mask(self) -> None:
+        stubs_added: list[str] = []
+        for mod_name in (
+            "cv2", "scipy", "scipy.interpolate", "skimage", "skimage.io",
+            "decord", "torchvision", "tqdm",
+        ):
+            if mod_name not in sys.modules:
+                try:
+                    importlib.import_module(mod_name)
+                except Exception:
+                    stub = types.ModuleType(mod_name)
+                    if mod_name == "scipy.interpolate":
+                        stub.UnivariateSpline = object
+                        stub.interp1d = object
+                    elif mod_name == "decord":
+                        stub.VideoReader = object
+                        stub.cpu = lambda x=0: x
+                    elif mod_name == "tqdm":
+                        stub.tqdm = lambda it, **kw: it
+                    sys.modules[mod_name] = stub
+                    stubs_added.append(mod_name)
+
+        try:
+            sys.modules.pop("models.utils", None)
+            utils_mod = importlib.import_module("models.utils")
+            warper = utils_mod.Warper(device="cpu")
+
+            h, w = 80, 96
+            # Uniform bright sidewalk [180/255] with a very dark carved-out jacket [15/255] in center
+            img_01 = torch.full((1, 3, h, w), 180.0 / 255.0, dtype=torch.float32)
+            img_01[:, :, 16:64, 32:64] = 15.0 / 255.0
+            mask1 = torch.ones((1, 1, h, w), dtype=torch.float32)
+            mask1[:, :, 16:64, 32:64] = 0.0  # carved dark subject
+            depth1 = torch.full((1, 1, h, w), 5.0, dtype=torch.float32)
+
+            K = torch.tensor([[[100.0, 0.0, w / 2.0], [0.0, 100.0, h / 2.0], [0.0, 0.0, 1.0]]], dtype=torch.float32)
+            pose_s = torch.eye(4, dtype=torch.float32).unsqueeze(0)
+            pose_t = pose_s.clone()
+            # Sub-pixel translation (+0.45 px) triggers bicubic negative-lobe overshoot if mask1 isn't guarded
+            pose_t[0, 0, 3] = 0.45 * 5.0 / 100.0
+
+            w_frame, w_mask, _, _ = warper.forward_warp(
+                img_01 * 2.0 - 1.0, mask1, depth1, pose_s, pose_t, K, None,
+                mask=False, twice=False, return_depth=True, bicubic_refine=True,
+            )
+            w_01 = ((w_frame + 1.0) * 0.5).clamp(0.0, 1.0)
+            valid_vals = w_01[:, 0][w_mask[:, 0] > 0.5]
+            # Must NOT overshoot above 180/255 (previously hit ~195-210/255 bright white line!)
+            self.assertLessEqual(float(valid_vals.max().item()) * 255.0, 181.5)
+            # Must NOT pull dark jacket color (<175/255) into valid sidewalk!
+            self.assertGreaterEqual(float(valid_vals.min().item()) * 255.0, 178.5)
+
+            # Also verify behind-camera points (large forward translation pushing depth<=0)
+            # are cleanly excluded without NaN or upside-down splatting over valid pixels.
+            pose_fwd = pose_s.clone()
+            pose_fwd[0, 2, 3] = -6.0  # moves camera 6m forward past depth=5m -> trans_z = -1.0 < 0
+            w_behind, m_behind, d_behind, _ = warper.forward_warp(
+                img_01 * 2.0 - 1.0,
+                torch.ones_like(mask1),
+                depth1,
+                pose_s,
+                pose_fwd,
+                K,
+                None,
+                mask=False,
+                twice=False,
+                return_depth=True,
+                bicubic_refine=True,
+            )
+            self.assertFalse(bool(torch.isnan(w_behind).any()))
+            self.assertFalse(bool(torch.isnan(d_behind).any()))
+            self.assertEqual(float(m_behind.sum().item()), 0.0)
+        finally:
+            sys.modules.pop("models.utils", None)
+            for mod_name in stubs_added:
+                sys.modules.pop(mod_name, None)
+
+    # ------------------------------------------------------------------
+    # 9. Method 3: Zero-expansion Harmonic/Poisson seamless blending
+    # ------------------------------------------------------------------
+    def test_harmonic_poisson_blend_zero_outward_change_and_zero_seam(self) -> None:
+        t, h, w = 2, 64, 80
+        # Real sidewalk background: horizontal gradient from 0.45 (left) to 0.70 (right)
+        xs = torch.linspace(0.45, 0.70, w).view(1, 1, 1, w).expand(3, t, h, w).clone()
+        valid = torch.ones((1, t, h, w), dtype=torch.float32)
+        valid[:, :, 16:48, 24:56] = 0.0  # central person hole
+
+        # Inpainted output has a +0.15 brightness shift AND a dark tile seam line inside the hole
+        inpaint = (xs + 0.15).clamp(0.0, 1.0)
+        inpaint[:, :, 31:33, 24:56] -= 0.10  # crisp horizontal tile joint generated inside hole
+
+        warped_u8 = (xs * 255.0 + 0.5).to(torch.uint8)
+        blended_u8 = blend_warped_with_inpaint(
+            warped_u8,
+            valid,
+            inpaint,
+            dilate_px=0,
+            feather_px=0,
+            match_color=False,
+            seamless_poisson=True,
+            device="cpu",
+            out_dtype=torch.uint8,
+        )
+        # 1) Outside hole: BIT-EXACT identical to warped_u8 (0 pixels modified/blurred!)
+        outside = (valid > 0.5).expand_as(warped_u8)
+        self.assertEqual(int((blended_u8[outside] != warped_u8[outside]).sum().item()), 0)
+
+        # 2) Across left/right hole boundary (x=23->24 and x=55->56): brightness jump eliminated (< 3/255 vs 38/255 raw!)
+        bl_f = blended_u8.float() / 255.0
+        jump_l = (bl_f[:, 0, 20:28, 24] - bl_f[:, 0, 20:28, 23]).abs().mean().item()
+        jump_r = (bl_f[:, 0, 20:28, 55] - bl_f[:, 0, 20:28, 56]).abs().mean().item()
+        self.assertLess(jump_l, 0.015)
+        self.assertLess(jump_r, 0.015)
+
+        # 3) Texture gradient (tile joint at y=31..32 inside hole) MUST be preserved!
+        tile_contrast = (bl_f[:, 0, 27, 40] - bl_f[:, 0, 31, 40]).mean().item()
+        self.assertGreater(tile_contrast, 0.07)
+
+    # ------------------------------------------------------------------
+    # 10. Method 2: Multi-frame 3D temporal static background backfill
+    # ------------------------------------------------------------------
+    def test_multiframe_3d_static_background_backfill(self) -> None:
+        n, h, w = 8, 64, 80
+        fx, fy, cx, cy = 80.0, 80.0, w / 2.0, h / 2.0
+        K = torch.tensor([[[fx, 0.0, cx], [0.0, fy, cy], [0.0, 0.0, 1.0]]], dtype=torch.float32).repeat(n, 1, 1)
+        # Static camera (rotation_only / homography path tests exact multi-frame backfill cleanly)
+        pose_s = torch.eye(4, dtype=torch.float32).unsqueeze(0).repeat(n, 1, 1)
+        pose_t = pose_s.clone()
+
+        # Ground truth static tiled background
+        yy, xx = torch.meshgrid(torch.arange(h), torch.arange(w), indexing="ij")
+        bg_gt = torch.stack([
+            (0.4 + 0.3 * ((xx // 8) % 2).float()),
+            (0.45 + 0.25 * ((yy // 8) % 2).float()),
+            torch.full((h, w), 0.55),
+        ], dim=0)  # [3, H, W]
+
+        src_u8 = (bg_gt.unsqueeze(0).repeat(n, 1, 1, 1) * 255.0 + 0.5).to(torch.uint8)
+        fg_mask = torch.zeros((n, 1, h, w), dtype=torch.bool)
+        # Frame 0..3: person stands on left [x=16..36]; Frame 4..7: person moves to right [x=44..64]
+        fg_mask[:4, :, 12:52, 16:36] = True
+        fg_mask[4:, :, 12:52, 44:64] = True
+        # Paint dark person in src_u8 where fg_mask is True (plus mild +5% brightness drift in frames 4..7)
+        for t in range(n):
+            if t >= 4:
+                src_u8[t] = (src_u8[t].float() * 1.06).clamp(0, 255).to(torch.uint8)
+            src_u8[t][:, fg_mask[t, 0]] = 20
+
+        # Initial single-frame warped background has person holes carved out
+        cond_u8 = src_u8.clone()
+        mask_f16 = (~fg_mask).to(torch.float16)
+        for t in range(n):
+            cond_u8[t][:, fg_mask[t, 0]] = 0
+
+        filled_cond, filled_mask, _, stats = aggregate_multiframe_static_background(
+            cond_u8,
+            mask_f16,
+            None,
+            src_frames_u8=src_u8,
+            depths_cpu=None,
+            pose_s_n44=pose_s,
+            pose_t_n44=pose_t,
+            K_n33=K,
+            fg_mask_n1hw=fg_mask,
+            warper=None,
+            donor_offsets=(-4, 4, -5, 5),
+            donor_fg_dilate_px=2,
+            max_overlap_mae=0.10,
+            device="cpu",
+        )
+        # Hole ratio must drop dramatically (from ~15.6% down to <1.5%)
+        self.assertGreater(stats["hole_ratio_before"], 0.14)
+        self.assertLess(stats["hole_ratio_after"], 0.02)
+        self.assertGreater(stats["donors_accepted"], 0)
+
+        # Recovered pixels inside Frame 0's person hole must match true tiled background (exposure-calibrated!)
+        rec_f0 = filled_cond[0].float() / 255.0
+        mae_hole0 = (rec_f0[:, 16:48, 20:32] - bg_gt[:, 16:48, 20:32]).abs().mean().item()
+        self.assertLess(mae_hole0, 0.03)
+
+    # ------------------------------------------------------------------
+    # 11. Method 2: DiffuEraser 4-Step auto-fallback to 2-Step when 4-Step file absent
+    # ------------------------------------------------------------------
+    def test_diffueraser_4step_auto_fallback_to_2step(self) -> None:
+        root, w_root = _create_mock_diffueraser_repo(self.tmp_dir, external_weights=True)
+        # Delete the 4-Step safetensors file so ONLY 2-Step exists
+        (w_root / "PCM_Weights" / "sd15" / "pcm_sd15_smallcfg_4step_converted.safetensors").unlink()
+        rec_path = self.tmp_dir / "rec_fb.json"
+        self._set_env("MOCK_DE_RECORD_JSON", str(rec_path))
+        self._set_env("MOCK_DE_MAX_IMG_SIZE", "99999")
+        self._set_env("MOCK_DE_NON_OOM_FAIL", None)
+
+        warped = torch.full((3, 8, 64, 96), 120, dtype=torch.uint8)
+        valid = torch.ones((1, 8, 64, 96), dtype=torch.float32)
+        valid[:, :, 16:48, 24:72] = 0.0
+
+        cfg = DiffuEraserRunConfig(
+            diffueraser_root=root,
+            weights_dir=w_root,
+            ckpt="4-Step",
+            mask_dilate=0,
+            diffueraser_mask_dilation=0,
+            blended=False,
+        )
+        out, meta = run_diffueraser_inpainting(
+            warped, valid, work_dir=self.tmp_dir / "_de_fb", cfg=cfg
+        )
+        self.assertEqual(tuple(out.shape), (3, 8, 64, 96))
+        self.assertEqual(meta["attempt_used"], 1)
+        records = json.loads(rec_path.read_text(encoding="utf-8"))
+        init_de = [r for r in records if r["event"] == "init_diffueraser"]
+        self.assertEqual(len(init_de), 1)
+        self.assertEqual(init_de[0]["ckpt"], "2-Step")
 
 
 if __name__ == "__main__":

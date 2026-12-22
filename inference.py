@@ -375,8 +375,8 @@ def get_parser():
     parser.add_argument(
         '--diffueraser_ckpt',
         type=str,
-        default='2-Step',
-        help="DiffuEraser PCM checkpoint preset (default: '2-Step'; e.g. '2-Step', '4-Step', '8-Step')",
+        default='4-Step',
+        help="DiffuEraser PCM checkpoint preset (default: '4-Step', auto-falls back to '2-Step' if missing; e.g. '2-Step', '4-Step', '8-Step', 'Normal CFG 4-Step')",
     )
     parser.add_argument(
         '--diffueraser_max_img_size',
@@ -387,8 +387,8 @@ def get_parser():
     parser.add_argument(
         '--diffueraser_mask_dilation',
         type=int,
-        default=4,
-        help='DiffuEraser mask_dilation_iter (auto-capped to <=2 when fg_decouple is active, default: 4)',
+        default=0,
+        help='DiffuEraser mask_dilation_iter (default: 0 for zero outward expansion into real background)',
     )
     parser.add_argument(
         '--diffueraser_subvideo_length',
@@ -424,7 +424,19 @@ def get_parser():
         '--diffueraser_no_blend',
         action='store_true',
         default=False,
-        help='Disable DiffuEraser internal Gaussian mask blending (default uses blended=True)',
+        help='Disable DiffuEraser internal 21x21 Gaussian mask blending (forced off when fg_decouple is active)',
+    )
+    parser.add_argument(
+        '--no_multiframe_bg_fill',
+        action='store_true',
+        default=False,
+        help='Disable multi-frame 3D temporal static background backfill before inpainting',
+    )
+    parser.add_argument(
+        '--no_poisson_blend',
+        action='store_true',
+        default=False,
+        help='Disable zero-expansion Harmonic/Poisson seamless blending for bg_clean.mp4 (fallback to linear feather)',
     )
     parser.add_argument(
         '--crop_ratio',
@@ -513,14 +525,14 @@ def get_parser():
     parser.add_argument(
         '--fg_bg_dilate_px',
         type=int,
-        default=2,
-        help='Dilation radius (px) around foreground mask removed from static background before warping/inpainting (default: 2)',
+        default=0,
+        help='Dilation radius (px) around foreground mask removed from static background before warping/inpainting (default: 0 = exact subject only)',
     )
     parser.add_argument(
         '--fg_shadow_px',
         type=int,
-        default=8,
-        help='Downward foot contact-shadow removal & soft transfer band height in px (0=disable, default: 8)',
+        default=0,
+        help='Downward foot contact-shadow removal & soft transfer band height in px (0=disable for zero outward hole expansion, default: 0)',
     )
     parser.add_argument(
         '--fg_matte_radius',

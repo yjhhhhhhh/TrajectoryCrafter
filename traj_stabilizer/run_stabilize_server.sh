@@ -71,8 +71,8 @@ GSAM2_BOX_THRESH="0.35"
 GSAM2_TEXT_THRESH="0.25"
 GSAM2_MAX_SIDE="0"            # 0 = full original resolution for crisp SAM2 boundaries
 COLMAP_MASK_DILATE="8"
-FG_BG_DILATE="2"              # Tight 2px background removal (avoids wide blurry ProPainter halo)
-FG_SHADOW_PX="8"              # Tight 8px downward foot contact-shadow band
+FG_BG_DILATE="0"              # 0px = exact subject mask only (zero outward background blur)
+FG_SHADOW_PX="0"              # 0px = do not carve extra sidewalk band under shoes by default
 FG_MATTE_RADIUS="2"           # Tight 2px RGB Guided-Filter matting (when MatAnyone is off)
 FG_OCCL_MARGIN="0.25"
 FG_MIN_AREA_RATIO="0.005"     # Auto-filter distant background pedestrians (<0.5% screen area)
@@ -89,15 +89,17 @@ FLYING_PIXEL_THRESH="0.08"    # Filter steep depth-ramp flying pixels before 6do
 DEPTH_WINDOW_SIZE=""
 DEPTH_OVERLAP=""
 DEPTH_VAE_CHUNK="0"
-DIFFUERASER_CKPT="2-Step"
+DIFFUERASER_CKPT="4-Step"
 DIFFUERASER_MAX_IMG_SIZE="960"
-DIFFUERASER_MASK_DILATION="4"
+DIFFUERASER_MASK_DILATION="0"
 DIFFUERASER_SUBVIDEO_LEN="50"
 DIFFUERASER_NEIGHBOR_LEN="10"
 DIFFUERASER_REF_STRIDE="10"
 DIFFUERASER_CHUNK_CORE="150"
 DIFFUERASER_CHUNK_CONTEXT="16"
 DIFFUERASER_NO_BLEND="false"
+NO_MULTIFRAME_BG_FILL="false"
+NO_POISSON_BLEND="false"
 PROPAINTER_SCALE="1.0"        # Initial ProPainter scale (1.0 = full base res; auto-fallbacks on OOM)
 PROPAINTER_MASK_DILATE="2"    # Depth-safe hole mask dilation px before ProPainter
 PROPAINTER_SUBVIDEO_LEN="40"
@@ -142,12 +144,14 @@ Options:
   --diffueraser-root <dir>        DiffuEraser repo root (default: auto-detect ~/preprocess/DiffuEraser or ${DATA_ROOT}/DiffuEraser)
   --diffueraser-python <python>   Optional Python binary for DiffuEraser subprocess (default: auto-detect)
   --diffueraser-weights <dir>     Optional DiffuEraser weights root (default: <DiffuEraser>/weights or checkpoints/DiffuEraser)
-  --diffueraser-ckpt <preset>     DiffuEraser PCM checkpoint preset (default: 2-Step)
+  --diffueraser-ckpt <preset>     DiffuEraser PCM checkpoint preset (default: 4-Step; auto-falls back to 2-Step)
   --diffueraser-max-img-size <px> DiffuEraser max_img_size for attempt 1 (default: 960; auto-fallbacks on OOM)
-  --diffueraser-mask-dilation <n> DiffuEraser mask_dilation_iter (auto-capped <=2 with fg_decouple, default: 4)
+  --diffueraser-mask-dilation <n> DiffuEraser mask_dilation_iter (default: 0 for zero outward expansion)
   --diffueraser-chunk-core <n>    Outer chunk core frames for long-video DiffuEraser (default: 150)
   --diffueraser-chunk-context <n> Symmetric context frames around each DiffuEraser chunk (default: 16)
   --diffueraser-no-blend          Disable DiffuEraser internal Gaussian blending
+  --no-multiframe-bg-fill         Disable multi-frame 3D static background backfill before inpainting
+  --no-poisson-blend              Disable zero-expansion Harmonic/Poisson seamless blending for bg_clean.mp4
   --crop-ratio <float>            Optional center-crop ratio in [0.0, 0.4] before inpainting (default: 0.0)
   --out-max-res <int>             Max long edge for HD warp & output (1280=720p default, 1920=1080p, 0=proc res)
   --fg-depth-gap <float>          Relative depth threshold for foreground contour protection (default: 0.18)
@@ -234,6 +238,8 @@ while [[ $# -gt 0 ]]; do
         --diffueraser-chunk-core)     DIFFUERASER_CHUNK_CORE="$2"; shift 2 ;;
         --diffueraser-chunk-context)  DIFFUERASER_CHUNK_CONTEXT="$2"; shift 2 ;;
         --diffueraser-no-blend)       DIFFUERASER_NO_BLEND="true"; shift ;;
+        --no-multiframe-bg-fill)      NO_MULTIFRAME_BG_FILL="true"; shift ;;
+        --no-poisson-blend)           NO_POISSON_BLEND="true"; shift ;;
         --crop-ratio)                 CROP_RATIO="$2"; shift 2 ;;
         --out-max-res)                OUT_MAX_RES="$2"; shift 2 ;;
         --fg-depth-gap)               FG_DEPTH_GAP="$2"; shift 2 ;;
@@ -771,6 +777,12 @@ if [[ -n "${DIFFUERASER_WEIGHTS_DIR}" ]]; then
 fi
 if [[ "${DIFFUERASER_NO_BLEND}" == "true" ]]; then
     TC_CMD+=(--diffueraser_no_blend)
+fi
+if [[ "${NO_MULTIFRAME_BG_FILL}" == "true" ]]; then
+    TC_CMD+=(--no_multiframe_bg_fill)
+fi
+if [[ "${NO_POISSON_BLEND}" == "true" ]]; then
+    TC_CMD+=(--no_poisson_blend)
 fi
 TC_CMD+=(--blend_dilate_px "${BLEND_DILATE}" --blend_feather_px "${BLEND_FEATHER}")
 if [[ "${NO_BLEND}" == "true" ]]; then

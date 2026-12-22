@@ -48,10 +48,10 @@ class DiffuEraserRunConfig:
     worker_script: Path | None = None
     weights_dir: Path | None = None
     propainter_weights_fallback: Path | None = None
-    ckpt: str = "2-Step"
+    ckpt: str = "4-Step"
     max_img_size: int = 960
-    mask_dilate: int = 2
-    diffueraser_mask_dilation: int = 2
+    mask_dilate: int = 0
+    diffueraser_mask_dilation: int = 0
     fg_depth_gap: float = 0.18
     subvideo_length: int = 50
     neighbor_length: int = 10
@@ -60,7 +60,7 @@ class DiffuEraserRunConfig:
     chunk_context_frames: int = 16
     fps: float = 30.0
     seed: int = 42
-    blended: bool = True
+    blended: bool = False
     keep_attempts: bool = False
     retry_settings: list[tuple[int, int, int, int]] | None = None
 

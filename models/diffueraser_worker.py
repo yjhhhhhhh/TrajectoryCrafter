@@ -299,9 +299,32 @@ def main() -> None:
         torch.cuda.empty_cache()
 
         # ---------------- Stage 2: DiffuEraser diffusion for all chunks ----------------
+        # Auto-fallback from 4-Step / 8-Step -> 2-Step if only 2-step PCM file is downloaded.
+        eff_ckpt = str(args.ckpt)
+        eff_guidance: float | None = None
+        if hasattr(de_mod, "checkpoints") and eff_ckpt in de_mod.checkpoints:
+            ckpt_info = de_mod.checkpoints[eff_ckpt]
+            ckpt_fname = ckpt_info[0].format("sd15")
+            pcm_file = Path("weights/PCM_Weights/sd15") / ckpt_fname
+            if not pcm_file.is_file():
+                fb_ckpt = "2-Step"
+                fb_file = Path("weights/PCM_Weights/sd15") / de_mod.checkpoints[fb_ckpt][0].format("sd15")
+                if eff_ckpt != fb_ckpt and fb_file.is_file():
+                    print(
+                        f"[DiffuEraserWorker] [WARN] Requested ckpt '{eff_ckpt}' ({ckpt_fname}) not found "
+                        f"in weights/PCM_Weights/sd15/; falling back cleanly to '{fb_ckpt}'.",
+                        flush=True,
+                    )
+                    eff_ckpt = fb_ckpt
+                    ckpt_info = de_mod.checkpoints[eff_ckpt]
+            # Respect non-zero guidance_scale for "Normal CFG ..." presets (upstream hardcodes 0 in __init__).
+            if len(ckpt_info) >= 3 and float(ckpt_info[2]) > 0.0:
+                eff_guidance = float(ckpt_info[2])
+
         print(
-            f"[DiffuEraserWorker] Stage 2/2: Loading DiffuEraser (ckpt={args.ckpt}, "
-            f"max_img_size={args.max_img_size}, mask_dilation={args.mask_dilation_iter})...",
+            f"[DiffuEraserWorker] Stage 2/2: Loading DiffuEraser (ckpt={eff_ckpt}, "
+            f"guidance={eff_guidance}, max_img_size={args.max_img_size}, "
+            f"mask_dilation={args.mask_dilation_iter}, blended={not bool(args.no_blend)})...",
             flush=True,
         )
         video_inpainting_sd = de_mod.DiffuEraser(
@@ -309,7 +332,7 @@ def main() -> None:
             args.base_model_path,
             args.vae_path,
             args.diffueraser_path,
-            ckpt=args.ckpt,
+            ckpt=eff_ckpt,
         )
         for ch in chunks:
             n_f = int(ch["num_frames"])
@@ -328,7 +351,7 @@ def main() -> None:
                 video_length=vid_len_sec,
                 mask_dilation_iter=int(args.mask_dilation_iter),
                 seed=int(args.seed) + int(ch["chunk_idx"]),
-                guidance_scale=None,
+                guidance_scale=eff_guidance,
                 blended=not bool(args.no_blend),
             )
             torch.cuda.empty_cache()

@@ -16,6 +16,7 @@ from models.diffueraser_runner import DiffuEraserRunConfig, run_diffueraser_inpa
 from models.propainter_runner import ProPainterRunConfig, run_propainter_inpainting
 from models.matanyone_runner import MatAnyoneError, MatAnyoneRunConfig, run_matanyone_alpha_matting
 from models.stabilize_utils import (
+    aggregate_multiframe_static_background,
     align_disparity_to_colmap,
     blend_warped_with_inpaint,
     build_bg_exclusion_and_shadow_masks,
@@ -769,8 +770,10 @@ class TrajCrafter:
         resolved_fg_inst_dir = (
             Path(fg_inst_dir_opt).resolve() if fg_inst_dir_opt else pose_data.fg_instance_dir
         )
-        fg_bg_dilate_px = max(0, int(getattr(opts, "fg_bg_dilate_px", 2)))
-        fg_shadow_px = max(0, int(getattr(opts, "fg_shadow_px", 8)))
+        fg_bg_dilate_px = max(0, int(getattr(opts, "fg_bg_dilate_px", 0)))
+        fg_shadow_px = max(0, int(getattr(opts, "fg_shadow_px", 0)))
+        do_multiframe_bg_fill = not bool(getattr(opts, "no_multiframe_bg_fill", False))
+        do_poisson_blend = not bool(getattr(opts, "no_poisson_blend", False))
         fg_matte_radius = max(1, int(getattr(opts, "fg_matte_radius", 2)))
         fg_occl_depth_margin = max(0.0, float(getattr(opts, "fg_occl_depth_margin", 0.25)))
         fg_min_area_ratio = max(0.0, float(getattr(opts, "fg_min_area_ratio", 0.005)))
@@ -1112,10 +1115,10 @@ class TrajCrafter:
                     )
                     d_i = depths_cpu[i : i + 1].to(opts.device)
 
-                # When close dynamic foreground is decoupled, relax background flying-pixel
-                # filtering so distant tree canopies / sky horizons aren't carved into cracks.
+                # When close dynamic foreground is decoupled, raise background flying-pixel
+                # threshold sharply so distant lampposts, steps & pedestrians aren't carved into cracks.
                 eff_flying_thresh = (
-                    max(flying_thresh, 0.16)
+                    max(flying_thresh, 0.35)
                     if (use_fg_decouple and flying_thresh > 0.0)
                     else flying_thresh
                 )
@@ -1154,6 +1157,35 @@ class TrajCrafter:
                 mask_f16[i] = w_mask[0].detach().cpu().to(torch.float16)
                 assert w_depth is not None
                 wdepth_f16[i] = w_depth[0].detach().cpu().to(torch.float16)
+
+        # 5a. Multi-frame 3D temporal static background backfill:
+        #     Project real HD static background pixels from distant clear frames into
+        #     disoccluded foreground & border holes before running DiffuEraser / ProPainter.
+        if do_multiframe_bg_fill:
+            print("==> [Stabilize] Running multi-frame 3D static background backfill...")
+            cond_u8, mask_f16, wdepth_f16, mf_stats = aggregate_multiframe_static_background(
+                cond_u8,
+                mask_f16,
+                wdepth_f16,
+                src_frames_u8=frames_u8,
+                depths_cpu=depths_cpu,
+                pose_s_n44=pose_s_cpu,
+                pose_t_n44=pose_t_cpu,
+                K_n33=K_warp_cpu,
+                fg_mask_n1hw=(fg_mask_n1hw if use_fg_decouple else None),
+                warper=(self.funwarp if not is_rot_only else None),
+                device=opts.device,
+            )
+            print(
+                f"==> [Stabilize] Multi-frame 3D backfill filled {mf_stats['pixels_filled']:,} px "
+                f"(hole ratio {mf_stats['hole_ratio_before']*100:.2f}% -> "
+                f"{mf_stats['hole_ratio_after']*100:.2f}%, "
+                f"donors accepted={mf_stats['donors_accepted']}, "
+                f"rejected_align={mf_stats['donors_rejected_align']})"
+            )
+            (Path(opts.save_dir) / "multiframe_bg_stats.json").write_text(
+                json.dumps(mf_stats, indent=2), encoding="utf-8"
+            )
 
         if depths_cpu is not None:
             del depths_cpu
@@ -1278,11 +1310,15 @@ class TrajCrafter:
             torch.cuda.empty_cache()
 
             if inpaint_backend == "diffueraser":
-                de_pre_dilate = int(getattr(opts, "propainter_mask_dilate", 2))
-                de_iter_dilate = int(getattr(opts, "diffueraser_mask_dilation", 4))
+                de_pre_dilate = int(getattr(opts, "diffueraser_pre_dilate", 0))
+                de_iter_dilate = int(getattr(opts, "diffueraser_mask_dilation", 0))
+                de_internal_blend = bool(getattr(opts, "diffueraser_internal_blend", False))
                 if use_fg_decouple:
-                    de_pre_dilate = min(de_pre_dilate, 1)
-                    de_iter_dilate = min(de_iter_dilate, 2)
+                    # Strictly zero outward dilation & no 21x21 outward Gaussian blur in DiffuEraser
+                    # so crisp background pixels outside the subject hole are 100% untouched.
+                    de_pre_dilate = 0
+                    de_iter_dilate = 0
+                    de_internal_blend = False
 
                 inpaint_work_dir = Path(opts.save_dir) / "_diffueraser_tmp"
                 de_weights_opt = getattr(opts, "diffueraser_weights_dir", None)
@@ -1292,7 +1328,7 @@ class TrajCrafter:
                     python_exe=getattr(opts, "diffueraser_python", None),
                     weights_dir=Path(de_weights_opt) if de_weights_opt else None,
                     propainter_weights_fallback=Path(pp_fallback_opt) if pp_fallback_opt else None,
-                    ckpt=str(getattr(opts, "diffueraser_ckpt", "2-Step")),
+                    ckpt=str(getattr(opts, "diffueraser_ckpt", "4-Step")),
                     max_img_size=int(getattr(opts, "diffueraser_max_img_size", 960)),
                     mask_dilate=de_pre_dilate,
                     diffueraser_mask_dilation=de_iter_dilate,
@@ -1304,7 +1340,10 @@ class TrajCrafter:
                     chunk_context_frames=int(getattr(opts, "diffueraser_chunk_context", 16)),
                     fps=out_fps,
                     seed=int(getattr(opts, "seed", 43)),
-                    blended=not bool(getattr(opts, "diffueraser_no_blend", False)),
+                    blended=(
+                        de_internal_blend
+                        and not bool(getattr(opts, "diffueraser_no_blend", False))
+                    ),
                     keep_attempts=keep_intermediate,
                 )
                 pp_inpainted, inpaint_meta = run_diffueraser_inpainting(
@@ -1362,18 +1401,19 @@ class TrajCrafter:
                 if mux_source_audio(gen_path, opts.source_video, audio_out):
                     print(f"==> [Stabilize] Muxed original audio -> {audio_out}")
 
-            # High-res foreground-protected feathered paste-back (100% sharp HD pixels outside holes)
+            # High-res foreground-protected paste-back (zero outward expansion + Poisson seamless cloning)
             if do_blend:
                 dilate_px = int(getattr(opts, "blend_dilate_px", 1))
                 feather_px = int(getattr(opts, "blend_feather_px", 3))
+                use_poisson = bool(do_poisson_blend)
                 if use_fg_decouple:
-                    # Never overwrite extra crisp background tiles outside the foreground hole
+                    # Strictly 0px outside hole touched; Poisson seamless blending harmonizes boundary tone
                     dilate_px = 0
-                    feather_px = min(feather_px, 2)
+                    feather_px = 0 if use_poisson else min(feather_px, 2)
                 print(
-                    f"==> [Stabilize] Compositing HD foreground-protected output "
+                    f"==> [Stabilize] Compositing HD background output "
                     f"({warp_w}x{warp_h}, dilate={dilate_px}px, feather={feather_px}px, "
-                    f"fg_protect={fg_protect})..."
+                    f"poisson={use_poisson}, fg_protect={fg_protect})..."
                 )
                 blended_hi = blend_warped_with_inpaint(
                     cond_hi,
@@ -1384,6 +1424,8 @@ class TrajCrafter:
                     feather_px=feather_px,
                     fg_depth_gap=fg_depth_gap,
                     match_color=False,
+                    seamless_poisson=use_poisson,
+                    device=opts.device,
                     out_dtype=torch.uint8,
                 )
             else:

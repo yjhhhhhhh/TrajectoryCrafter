@@ -273,10 +273,11 @@ class Warper:
         trans_points1 = self.compute_transformed_points(
             depth1, transformation1, transformation2, intrinsic1, intrinsic2
         )
-        trans_coordinates = (
-            trans_points1[:, :, :, :2, 0] / trans_points1[:, :, :, 2:3, 0]
-        )
         trans_depth1 = trans_points1[:, :, :, 2, 0]
+        valid_z = trans_depth1 > 1e-2
+        safe_z = torch.where(valid_z, trans_depth1, torch.ones_like(trans_depth1))
+        trans_coordinates = trans_points1[:, :, :, :2, 0] / safe_z.unsqueeze(-1)
+        mask1 = mask1 * valid_z.unsqueeze(1).to(mask1.dtype)
         grid = self.create_grid(b, h, w).to(trans_coordinates)
         flow12 = trans_coordinates.permute(0, 3, 1, 2) - grid
         if not twice:
@@ -452,7 +453,7 @@ class Warper:
 
         sat_depth1 = torch.clamp(depth1, min=0, max=1000)
         log_depth1 = torch.log(1 + sat_depth1)
-        depth_weights = torch.exp(log_depth1 / log_depth1.max() * 50)
+        depth_weights = torch.exp(log_depth1 / log_depth1.max().clamp_min(1e-6) * 50)
 
         weight_nw = torch.moveaxis(
             prox_weight_nw * mask1 * flow12_mask / depth_weights.unsqueeze(1),
@@ -641,6 +642,18 @@ class Warper:
         gy = (2.0 * v_s / denom_y - 1.0).to(frame1.dtype)
         grid = torch.stack([gx, gy], dim=-1)
 
+        # Require the full 5x5 source neighborhood (covers the 4x4 bicubic support)
+        # to be valid (`mask1 == 1`) so negative bicubic lobes NEVER sample across a
+        # carved foreground mask boundary and create a 1-2px bright/dark Gibbs ringing halo.
+        m1_safe_src = 1.0 - F.max_pool2d(
+            1.0 - mask1, kernel_size=5, stride=1, padding=2
+        )
+        m1_safe = (
+            F.grid_sample(
+                m1_safe_src, grid, mode="nearest", padding_mode="zeros", align_corners=True
+            )[:, 0]
+            > 0.5
+        )
         m1_near = F.grid_sample(
             mask1, grid, mode="nearest", padding_mode="zeros", align_corners=True
         )[:, 0]
@@ -678,6 +691,7 @@ class Warper:
             & (warped_depth2[:, 0] > 1e-4)
             & in_bounds
             & (m1_near > 0.5)
+            & m1_safe
             & (rel_err <= float(depth_tol))
             & (~on_cliff)
         )
