@@ -71,8 +71,8 @@ GSAM2_BOX_THRESH="0.35"
 GSAM2_TEXT_THRESH="0.25"
 GSAM2_MAX_SIDE="0"            # 0 = full original resolution for crisp SAM2 boundaries
 COLMAP_MASK_DILATE="8"
-FG_BG_DILATE="3"              # 3px = cleanly absorbs 1-2px clothing/white rim into hole mask without over-blurring BG
-FG_SHADOW_PX="0"              # 0px = do not carve extra sidewalk band under shoes by default
+FG_BG_DILATE="0"              # 0px pre-warp; DiffuEraser applies official mask_dilation_iter=8 internally
+FG_SHADOW_PX="0"              # 0px = handled cleanly by DiffuEraser mask_dilation_iter=8
 FG_MATTE_RADIUS="2"           # Tight 2px RGB Guided-Filter matting (when MatAnyone is off)
 FG_OCCL_MARGIN="0.25"
 FG_MIN_AREA_RATIO="0.005"     # Auto-filter distant background pedestrians (<0.5% screen area)
@@ -89,22 +89,26 @@ FLYING_PIXEL_THRESH="0.08"    # Filter steep depth-ramp flying pixels before 6do
 DEPTH_WINDOW_SIZE=""
 DEPTH_OVERLAP=""
 DEPTH_VAE_CHUNK="0"
-DIFFUERASER_CKPT="Normal CFG 4-Step"
-DIFFUERASER_MAX_IMG_SIZE="1280"
-DIFFUERASER_MASK_DILATION="0"
-DIFFUERASER_SUBVIDEO_LEN="32"
+DIFFUERASER_CKPT="2-Step"
+DIFFUERASER_MAX_IMG_SIZE="960"
+DIFFUERASER_MASK_DILATION="8"
+DIFFUERASER_SUBVIDEO_LEN="50"
 DIFFUERASER_NEIGHBOR_LEN="10"
 DIFFUERASER_REF_STRIDE="10"
-DIFFUERASER_CHUNK_CORE="120"
+DIFFUERASER_CHUNK_CORE="150"
 DIFFUERASER_CHUNK_CONTEXT="16"
 DIFFUERASER_NO_BLEND="false"
 DIFFUERASER_BG_PROMPT=""
 DIFFUERASER_CFG=""
+AUTO_BG_PROMPT="false"
 NO_AUTO_BG_PROMPT="false"
+ONION_PEEL_PRIOR="false"
 NO_ONION_PEEL_PRIOR="false"
+FLOW_ONLY_MASK="false"
 NO_FLOW_ONLY_MASK="false"
 MULTIFRAME_BG_FILL="false"
 NO_MULTIFRAME_BG_FILL="false"
+POISSON_BLEND="false"
 NO_POISSON_BLEND="false"
 PROPAINTER_SCALE="1.0"        # Initial ProPainter scale (1.0 = full base res; auto-fallbacks on OOM)
 PROPAINTER_MASK_DILATE="2"    # Depth-safe hole mask dilation px before ProPainter
@@ -150,20 +154,24 @@ Options:
   --diffueraser-root <dir>        DiffuEraser repo root (default: auto-detect ~/preprocess/DiffuEraser or ${DATA_ROOT}/DiffuEraser)
   --diffueraser-python <python>   Optional Python binary for DiffuEraser subprocess (default: auto-detect)
   --diffueraser-weights <dir>     Optional DiffuEraser weights root (default: <DiffuEraser>/weights or checkpoints/DiffuEraser)
-  --diffueraser-ckpt <preset>     DiffuEraser PCM checkpoint preset (default: Normal CFG 4-Step; auto-falls back to 4-Step/2-Step)
-  --diffueraser-max-img-size <px> DiffuEraser max_img_size for attempt 1 (default: 1280 = 1:1 720p; auto-fallbacks on OOM)
-  --diffueraser-mask-dilation <n> DiffuEraser mask_dilation_iter (default: 0 for zero extra outward expansion)
-  --diffueraser-chunk-core <n>    Outer chunk core frames for long-video DiffuEraser (default: 120)
+  --diffueraser-ckpt <preset>     DiffuEraser PCM checkpoint preset (default: 2-Step matching official run_diffueraser.py)
+  --diffueraser-max-img-size <px> DiffuEraser max_img_size for attempt 1 (default: 960 matching official run_diffueraser.py)
+  --diffueraser-mask-dilation <n> DiffuEraser mask_dilation_iter (default: 8 matching official run_diffueraser.py)
+  --diffueraser-chunk-core <n>    Outer chunk core frames for long-video DiffuEraser (default: 150)
   --diffueraser-chunk-context <n> Symmetric context frames around each DiffuEraser chunk (default: 16)
-  --diffueraser-no-blend          Disable DiffuEraser internal Gaussian blending
-  --bg-prompt <text>              Manual pure-background prompt for DiffuEraser (default: auto BLIP-2 on surrounding scenery)
-  --diffueraser-cfg <float>       Override DiffuEraser CFG guidance scale (default: auto 3.5 for Normal CFG / 1.5 for 4-Step)
-  --no-auto-bg-prompt             Disable automatic BLIP-2 pure-background prompt generation
-  --no-onion-peel-prior           Disable 3x3 valid-edge onion-peel prior replacement on optical-flow dead-zones
-  --no-flow-only-mask             Disable ProPainter flow-only dead-zone handoff (diffuse full hole mask)
+  --diffueraser-no-blend          Disable DiffuEraser internal 21x21 Gaussian blending (default: on)
+  --bg-prompt <text>              Optional manual background prompt for DiffuEraser (default: empty matching official)
+  --diffueraser-cfg <float>       Override DiffuEraser CFG guidance scale (default: 0.0 matching official)
+  --auto-bg-prompt                Enable experimental automatic BLIP-2 background prompt (default: off)
+  --no-auto-bg-prompt             Disable automatic BLIP-2 background prompt (default)
+  --onion-peel-prior              Enable experimental 3x3 onion-peel prior hook (default: off = official ProPainter)
+  --no-onion-peel-prior           Disable 3x3 onion-peel prior hook (default)
+  --flow-only-mask                Enable experimental ProPainter flow-only dead-zone handoff (default: off)
+  --no-flow-only-mask             Disable ProPainter flow-only dead-zone handoff (default)
   --multiframe-bg-fill            Enable experimental multi-frame 3D static background backfill (default: off)
   --no-multiframe-bg-fill         Disable multi-frame 3D static background backfill (default)
-  --no-poisson-blend              Disable zero-expansion Harmonic/Poisson seamless blending for bg_clean.mp4
+  --poisson-blend                 Enable experimental Harmonic/Poisson seamless blending (default: off = official feather)
+  --no-poisson-blend              Disable Harmonic/Poisson seamless blending (default)
   --crop-ratio <float>            Optional center-crop ratio in [0.0, 0.4] before inpainting (default: 0.0)
   --out-max-res <int>             Max long edge for HD warp & output (1280=720p default, 1920=1080p, 0=proc res)
   --fg-depth-gap <float>          Relative depth threshold for foreground contour protection (default: 0.18)
@@ -201,7 +209,7 @@ Options:
   --gsam2-max-side <int>          Max image long edge passed to SAM2 tracker (0=full res default)
   --colmap-mask-dilate <px>       Foreground exclusion dilation (px) for GLOMAP/COLMAP SIFT (default: 8)
   --fg-mask-dir <dir>             Reuse precomputed aligned foreground binary masks (skips SAM2)
-  --fg-bg-dilate <px>             Foreground removal dilation (px) on static BG before warp (default: 3)
+  --fg-bg-dilate <px>             Foreground removal dilation (px) on static BG before warp (default: 0)
   --fg-shadow-px <px>             Downward foot contact-shadow band in px (0=off, default: 0)
   --fg-matte-radius <px>          Tight RGB Guided-Filter alpha matting radius (default: 2)
   --fg-occl-margin <float>        Static-in-front-of-dynamic occlusion depth margin (default: 0.25)
@@ -252,11 +260,15 @@ while [[ $# -gt 0 ]]; do
         --diffueraser-no-blend)       DIFFUERASER_NO_BLEND="true"; shift ;;
         --bg-prompt)                  DIFFUERASER_BG_PROMPT="$2"; shift 2 ;;
         --diffueraser-cfg)            DIFFUERASER_CFG="$2"; shift 2 ;;
+        --auto-bg-prompt)             AUTO_BG_PROMPT="true"; shift ;;
         --no-auto-bg-prompt)          NO_AUTO_BG_PROMPT="true"; shift ;;
+        --onion-peel-prior)           ONION_PEEL_PRIOR="true"; shift ;;
         --no-onion-peel-prior)        NO_ONION_PEEL_PRIOR="true"; shift ;;
+        --flow-only-mask)             FLOW_ONLY_MASK="true"; shift ;;
         --no-flow-only-mask)          NO_FLOW_ONLY_MASK="true"; shift ;;
         --multiframe-bg-fill)         MULTIFRAME_BG_FILL="true"; shift ;;
         --no-multiframe-bg-fill)      NO_MULTIFRAME_BG_FILL="true"; shift ;;
+        --poisson-blend)              POISSON_BLEND="true"; shift ;;
         --no-poisson-blend)           NO_POISSON_BLEND="true"; shift ;;
         --crop-ratio)                 CROP_RATIO="$2"; shift 2 ;;
         --out-max-res)                OUT_MAX_RES="$2"; shift 2 ;;
@@ -802,11 +814,20 @@ fi
 if [[ -n "${DIFFUERASER_CFG}" ]]; then
     TC_CMD+=(--diffueraser_guidance_scale "${DIFFUERASER_CFG}")
 fi
+if [[ "${AUTO_BG_PROMPT}" == "true" ]]; then
+    TC_CMD+=(--auto_bg_prompt)
+fi
 if [[ "${NO_AUTO_BG_PROMPT}" == "true" ]]; then
     TC_CMD+=(--no_auto_bg_prompt)
 fi
+if [[ "${ONION_PEEL_PRIOR}" == "true" ]]; then
+    TC_CMD+=(--onion_peel_prior)
+fi
 if [[ "${NO_ONION_PEEL_PRIOR}" == "true" ]]; then
     TC_CMD+=(--no_onion_peel_prior)
+fi
+if [[ "${FLOW_ONLY_MASK}" == "true" ]]; then
+    TC_CMD+=(--flow_only_mask)
 fi
 if [[ "${NO_FLOW_ONLY_MASK}" == "true" ]]; then
     TC_CMD+=(--no_flow_only_mask)
@@ -816,6 +837,9 @@ if [[ "${MULTIFRAME_BG_FILL}" == "true" ]]; then
 fi
 if [[ "${NO_MULTIFRAME_BG_FILL}" == "true" ]]; then
     TC_CMD+=(--no_multiframe_bg_fill)
+fi
+if [[ "${POISSON_BLEND}" == "true" ]]; then
+    TC_CMD+=(--poisson_blend)
 fi
 if [[ "${NO_POISSON_BLEND}" == "true" ]]; then
     TC_CMD+=(--no_poisson_blend)

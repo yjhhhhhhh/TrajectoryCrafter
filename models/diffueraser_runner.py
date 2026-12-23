@@ -48,21 +48,21 @@ class DiffuEraserRunConfig:
     worker_script: Path | None = None
     weights_dir: Path | None = None
     propainter_weights_fallback: Path | None = None
-    ckpt: str = "Normal CFG 4-Step"
-    max_img_size: int = 1280
+    ckpt: str = "2-Step"
+    max_img_size: int = 960
     mask_dilate: int = 0
-    diffueraser_mask_dilation: int = 0
+    diffueraser_mask_dilation: int = 8
     fg_depth_gap: float = 0.18
-    subvideo_length: int = 32
+    subvideo_length: int = 50
     neighbor_length: int = 10
     ref_stride: int = 10
-    chunk_core_frames: int = 120
+    chunk_core_frames: int = 150
     chunk_context_frames: int = 16
     fps: float = 30.0
     seed: int = 42
-    blended: bool = False
-    onion_peel_prior: bool = True
-    flow_only_prior_mask: bool = True
+    blended: bool = True
+    onion_peel_prior: bool = False
+    flow_only_prior_mask: bool = False
     prompt: str | None = None
     negative_prompt: str | None = None
     guidance_scale: float | None = None
@@ -129,13 +129,14 @@ def build_diffueraser_retry_schedule(
         sv0 = max(4, int(cfg.subvideo_length))
         nb0 = max(2, int(cfg.neighbor_length))
         rs0 = max(2, int(cfg.ref_stride))
-        raw = [
-            (m0, sv0, nb0, rs0),
-            (min(m0, 960), min(sv0, 40), min(nb0, 10), max(rs0, 10)),
+        raw = [(m0, sv0, nb0, rs0)]
+        if m0 > 960:
+            raw.append((960, min(sv0, 40), min(nb0, 10), max(rs0, 10)))
+        raw.extend([
             (min(m0, 768), min(sv0, 30), min(nb0, 8), max(rs0, 12)),
             (min(m0, 640), min(sv0, 24), min(nb0, 6), max(rs0, 14)),
             (min(m0, 512), min(sv0, 16), min(nb0, 6), max(rs0, 16)),
-        ]
+        ])
 
     dedup: list[tuple[int, int, int, int]] = []
     for item in raw:

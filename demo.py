@@ -772,12 +772,14 @@ class TrajCrafter:
         resolved_fg_inst_dir = (
             Path(fg_inst_dir_opt).resolve() if fg_inst_dir_opt else pose_data.fg_instance_dir
         )
-        fg_bg_dilate_px = max(0, int(getattr(opts, "fg_bg_dilate_px", 3)))
+        fg_bg_dilate_px = max(0, int(getattr(opts, "fg_bg_dilate_px", 0)))
         fg_shadow_px = max(0, int(getattr(opts, "fg_shadow_px", 0)))
         do_multiframe_bg_fill = bool(getattr(opts, "multiframe_bg_fill", False)) and (
             not bool(getattr(opts, "no_multiframe_bg_fill", False))
         )
-        do_poisson_blend = not bool(getattr(opts, "no_poisson_blend", False))
+        do_poisson_blend = bool(getattr(opts, "poisson_blend", False)) and (
+            not bool(getattr(opts, "no_poisson_blend", False))
+        )
         fg_matte_radius = max(1, int(getattr(opts, "fg_matte_radius", 2)))
         fg_occl_depth_margin = max(0.0, float(getattr(opts, "fg_occl_depth_margin", 0.25)))
         fg_min_area_ratio = max(0.0, float(getattr(opts, "fg_min_area_ratio", 0.005)))
@@ -901,14 +903,16 @@ class TrajCrafter:
             )
         elif inpaint_backend == "diffueraser" and not opts.render_only:
             manual_de_prompt = getattr(opts, "diffueraser_prompt", None)
-            no_auto_bg_prompt = bool(getattr(opts, "no_auto_bg_prompt", False))
+            want_auto_bg_prompt = bool(getattr(opts, "auto_bg_prompt", False)) and (
+                not bool(getattr(opts, "no_auto_bg_prompt", False))
+            )
             raw_blip_cap = ""
-            prompt_source = "disabled"
+            prompt_source = "official_default_empty"
             if manual_de_prompt is not None and str(manual_de_prompt).strip():
                 diffueraser_prompt = str(manual_de_prompt).strip()
                 prompt_source = "manual"
                 print(f"==> [Stabilize] Using manual DiffuEraser background prompt: {diffueraser_prompt}")
-            elif not no_auto_bg_prompt:
+            elif want_auto_bg_prompt:
                 mid_global = n_frames // 2
                 fg_mid_np = (
                     fg_mask_n1hw[mid_global, 0].cpu().numpy()
@@ -1389,14 +1393,14 @@ class TrajCrafter:
 
             if inpaint_backend == "diffueraser":
                 de_pre_dilate = int(getattr(opts, "diffueraser_pre_dilate", 0))
-                de_iter_dilate = int(getattr(opts, "diffueraser_mask_dilation", 0))
-                de_internal_blend = bool(getattr(opts, "diffueraser_internal_blend", False))
-                if use_fg_decouple:
-                    # Strictly zero outward dilation & no 21x21 outward Gaussian blur in DiffuEraser
-                    # so crisp background pixels outside the subject hole are 100% untouched.
-                    de_pre_dilate = 0
-                    de_iter_dilate = 0
-                    de_internal_blend = False
+                de_iter_dilate = max(0, int(getattr(opts, "diffueraser_mask_dilation", 8)))
+                de_internal_blend = not bool(getattr(opts, "diffueraser_no_blend", False))
+                de_onion_peel = bool(getattr(opts, "onion_peel_prior", False)) and (
+                    not bool(getattr(opts, "no_onion_peel_prior", False))
+                )
+                de_flow_only = bool(getattr(opts, "flow_only_mask", False)) and (
+                    not bool(getattr(opts, "no_flow_only_mask", False))
+                )
 
                 inpaint_work_dir = Path(opts.save_dir) / "_diffueraser_tmp"
                 de_weights_opt = getattr(opts, "diffueraser_weights_dir", None)
@@ -1406,26 +1410,23 @@ class TrajCrafter:
                     python_exe=getattr(opts, "diffueraser_python", None),
                     weights_dir=Path(de_weights_opt) if de_weights_opt else None,
                     propainter_weights_fallback=Path(pp_fallback_opt) if pp_fallback_opt else None,
-                    ckpt=str(getattr(opts, "diffueraser_ckpt", "Normal CFG 4-Step")),
-                    max_img_size=int(getattr(opts, "diffueraser_max_img_size", 1280)),
+                    ckpt=str(getattr(opts, "diffueraser_ckpt", "2-Step")),
+                    max_img_size=int(getattr(opts, "diffueraser_max_img_size", 960)),
                     mask_dilate=de_pre_dilate,
                     diffueraser_mask_dilation=de_iter_dilate,
                     fg_depth_gap=fg_depth_gap,
-                    subvideo_length=int(getattr(opts, "diffueraser_subvideo_length", 32)),
+                    subvideo_length=int(getattr(opts, "diffueraser_subvideo_length", 50)),
                     neighbor_length=int(getattr(opts, "diffueraser_neighbor_length", 10)),
                     ref_stride=int(getattr(opts, "diffueraser_ref_stride", 10)),
-                    chunk_core_frames=int(getattr(opts, "diffueraser_chunk_core", 120)),
+                    chunk_core_frames=int(getattr(opts, "diffueraser_chunk_core", 150)),
                     chunk_context_frames=int(getattr(opts, "diffueraser_chunk_context", 16)),
                     fps=out_fps,
                     seed=int(getattr(opts, "seed", 43)),
-                    blended=(
-                        de_internal_blend
-                        and not bool(getattr(opts, "diffueraser_no_blend", False))
-                    ),
-                    onion_peel_prior=not bool(getattr(opts, "no_onion_peel_prior", False)),
-                    flow_only_prior_mask=not bool(getattr(opts, "no_flow_only_mask", False)),
+                    blended=de_internal_blend,
+                    onion_peel_prior=de_onion_peel,
+                    flow_only_prior_mask=de_flow_only,
                     prompt=diffueraser_prompt,
-                    negative_prompt=diffueraser_neg_prompt,
+                    negative_prompt=(diffueraser_neg_prompt if diffueraser_prompt else None),
                     guidance_scale=getattr(opts, "diffueraser_guidance_scale", None),
                     keep_attempts=keep_intermediate,
                 )
@@ -1484,25 +1485,38 @@ class TrajCrafter:
                 if mux_source_audio(gen_path, opts.source_video, audio_out):
                     print(f"==> [Stabilize] Muxed original audio -> {audio_out}")
 
-            # High-res foreground-protected paste-back (zero outward expansion + Poisson seamless cloning)
+            # High-res paste-back: for DiffuEraser, mirror official DiffuEraser's dilated +
+            # soft-feathered boundary transition so the dilated rim & foot shadows are cleanly
+            # covered while keeping native 720p/1080p sharpness across the rest of the frame.
             if do_blend:
                 dilate_px = int(getattr(opts, "blend_dilate_px", 1))
                 feather_px = int(getattr(opts, "blend_feather_px", 3))
                 use_poisson = bool(do_poisson_blend)
-                if use_fg_decouple:
-                    # Strictly 0px outside hole touched; Poisson seamless blending harmonizes boundary tone
+                blend_depth_ref = wdepth_hi
+                if inpaint_backend == "diffueraser":
+                    de_dil_eff = max(0, int(getattr(opts, "diffueraser_mask_dilation", 8)))
+                    de_scale_to_hi = float(max(warp_w, warp_h)) / float(
+                        max(1, int(inpaint_meta.get("max_img_size", 960)))
+                    )
+                    dilate_px = max(dilate_px, int(round(de_dil_eff * max(1.0, de_scale_to_hi))))
+                    feather_px = 0 if use_poisson else max(feather_px, 10)
+                    if use_fg_decouple:
+                        # Dynamic subject is already removed from static BG; do not depth-block
+                        # the dilated rim/foot-shadow zone during official-aligned paste-back.
+                        blend_depth_ref = None
+                elif use_fg_decouple:
                     dilate_px = 0
                     feather_px = 0 if use_poisson else min(feather_px, 2)
                 print(
                     f"==> [Stabilize] Compositing HD background output "
                     f"({warp_w}x{warp_h}, dilate={dilate_px}px, feather={feather_px}px, "
-                    f"poisson={use_poisson}, fg_protect={fg_protect})..."
+                    f"poisson={use_poisson}, fg_protect={blend_depth_ref is not None})..."
                 )
                 blended_hi = blend_warped_with_inpaint(
                     cond_hi,
                     mask_hi,
                     pp_inpainted,
-                    warped_depth_highres=wdepth_hi,
+                    warped_depth_highres=blend_depth_ref,
                     dilate_px=dilate_px,
                     feather_px=feather_px,
                     fg_depth_gap=fg_depth_gap,

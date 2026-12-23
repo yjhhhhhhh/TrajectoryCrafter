@@ -375,26 +375,26 @@ def get_parser():
     parser.add_argument(
         '--diffueraser_ckpt',
         type=str,
-        default='Normal CFG 4-Step',
-        help="DiffuEraser PCM checkpoint preset (default: 'Normal CFG 4-Step', auto-falls back cleanly to '4-Step' -> '2-Step' if missing)",
+        default='2-Step',
+        help="DiffuEraser PCM checkpoint preset (default: '2-Step' matching official run_diffueraser.py; e.g. '2-Step', '4-Step', 'Normal CFG 4-Step')",
     )
     parser.add_argument(
         '--diffueraser_max_img_size',
         type=int,
-        default=1280,
-        help='DiffuEraser max_img_size long edge for attempt 1 (default: 1280 = 1:1 native 720p; auto-falls back to 960/768/640/512 on OOM)',
+        default=960,
+        help='DiffuEraser max_img_size long edge for attempt 1 (default: 960 matching official run_diffueraser.py; auto-falls back on OOM)',
     )
     parser.add_argument(
         '--diffueraser_mask_dilation',
         type=int,
-        default=0,
-        help='DiffuEraser mask_dilation_iter (default: 0 for zero extra outward expansion beyond fg_bg_dilate_px)',
+        default=8,
+        help='DiffuEraser mask_dilation_iter (default: 8 matching official run_diffueraser.py to cleanly remove subject rim & foot shadows)',
     )
     parser.add_argument(
         '--diffueraser_subvideo_length',
         type=int,
-        default=32,
-        help='DiffuEraser ProPainter-prior subvideo_length for attempt 1 (default: 32 for 1280p on 24GB GPU)',
+        default=50,
+        help='DiffuEraser ProPainter-prior subvideo_length for attempt 1 (default: 50 matching official run_diffueraser.py)',
     )
     parser.add_argument(
         '--diffueraser_neighbor_length',
@@ -411,8 +411,8 @@ def get_parser():
     parser.add_argument(
         '--diffueraser_chunk_core',
         type=int,
-        default=120,
-        help='Outer chunk core frame count for long-video DiffuEraser inference (default: 120)',
+        default=150,
+        help='Outer chunk core frame count for long-video DiffuEraser inference (default: 150)',
     )
     parser.add_argument(
         '--diffueraser_chunk_context',
@@ -424,25 +424,37 @@ def get_parser():
         '--diffueraser_no_blend',
         action='store_true',
         default=False,
-        help='Disable DiffuEraser internal 21x21 Gaussian mask blending (forced off when fg_decouple is active)',
+        help='Disable DiffuEraser internal 21x21 Gaussian mask blending (default: enabled matching official run_diffueraser.py)',
+    )
+    parser.add_argument(
+        '--onion_peel_prior',
+        action='store_true',
+        default=False,
+        help='Opt-in experimental 3x3 valid-edge onion-peel prior replacement on ProPainter dead-zones (default: off = official ProPainter)',
     )
     parser.add_argument(
         '--no_onion_peel_prior',
         action='store_true',
         default=False,
-        help='Disable 3x3 valid-edge onion-peel prior replacement on ProPainter optical-flow dead-zones',
+        help='Explicitly disable 3x3 onion-peel prior replacement (already off by default)',
+    )
+    parser.add_argument(
+        '--flow_only_mask',
+        action='store_true',
+        default=False,
+        help='Opt-in experimental ProPainter flow-only dead-zone handoff (default: off = official full mask)',
     )
     parser.add_argument(
         '--no_flow_only_mask',
         action='store_true',
         default=False,
-        help='Disable ProPainter flow-only dead-zone handoff (run DiffuEraser over the entire hole mask instead of only optical-flow dead-zones)',
+        help='Explicitly disable ProPainter flow-only dead-zone handoff (already off by default)',
     )
     parser.add_argument(
         '--diffueraser_prompt',
         type=str,
         default=None,
-        help='Manual pure-background prompt for DiffuEraser (default: auto-generated via BLIP-2 on person-free surrounding scenery)',
+        help='Optional manual background prompt for DiffuEraser (default: empty matching official run_diffueraser.py)',
     )
     parser.add_argument(
         '--diffueraser_negative_prompt',
@@ -454,13 +466,19 @@ def get_parser():
         '--diffueraser_guidance_scale',
         type=float,
         default=None,
-        help='Override DiffuEraser CFG guidance_scale (default: auto 3.5 for Normal CFG 4-Step, 1.5 for 4-Step smallcfg with prompt)',
+        help='Override DiffuEraser CFG guidance_scale (default: 0.0 matching official run_diffueraser.py)',
+    )
+    parser.add_argument(
+        '--auto_bg_prompt',
+        action='store_true',
+        default=False,
+        help='Opt-in automatic BLIP-2 pure-background prompt generation for DiffuEraser (default: off = official empty prompt)',
     )
     parser.add_argument(
         '--no_auto_bg_prompt',
         action='store_true',
         default=False,
-        help='Disable automatic BLIP-2 pure-background prompt generation for DiffuEraser',
+        help='Explicitly disable automatic BLIP-2 pure-background prompt generation (already off by default)',
     )
     parser.add_argument(
         '--multiframe_bg_fill',
@@ -475,10 +493,16 @@ def get_parser():
         help='Explicitly disable multi-frame 3D temporal static background backfill (already off by default)',
     )
     parser.add_argument(
+        '--poisson_blend',
+        action='store_true',
+        default=False,
+        help='Opt-in zero-expansion Harmonic/Poisson seamless blending for bg_clean.mp4 (default: off = official soft feather)',
+    )
+    parser.add_argument(
         '--no_poisson_blend',
         action='store_true',
         default=False,
-        help='Disable zero-expansion Harmonic/Poisson seamless blending for bg_clean.mp4 (fallback to linear feather)',
+        help='Explicitly disable Harmonic/Poisson seamless blending (already off by default)',
     )
     parser.add_argument(
         '--crop_ratio',
@@ -567,8 +591,8 @@ def get_parser():
     parser.add_argument(
         '--fg_bg_dilate_px',
         type=int,
-        default=3,
-        help='Dilation radius (px) around foreground mask removed from static background before warping/inpainting (default: 3 = removes 1-2px clothing/white fringe into hole mask)',
+        default=0,
+        help='Dilation radius (px) around foreground mask removed from static background before warping (default: 0; DiffuEraser applies official mask_dilation_iter=8 internally)',
     )
     parser.add_argument(
         '--fg_shadow_px',

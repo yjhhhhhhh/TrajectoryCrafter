@@ -595,22 +595,26 @@ class TestDiffuEraserStabilize(unittest.TestCase):
             parser = inf.get_parser()
             defaults = parser.parse_args([])
             self.assertEqual(defaults.inpaint_backend, "diffueraser")
-            self.assertEqual(defaults.diffueraser_ckpt, "Normal CFG 4-Step")
-            self.assertEqual(defaults.diffueraser_max_img_size, 1280)
-            self.assertEqual(defaults.diffueraser_mask_dilation, 0)
-            self.assertEqual(defaults.diffueraser_subvideo_length, 32)
-            self.assertEqual(defaults.diffueraser_chunk_core, 120)
+            self.assertEqual(defaults.diffueraser_ckpt, "2-Step")
+            self.assertEqual(defaults.diffueraser_max_img_size, 960)
+            self.assertEqual(defaults.diffueraser_mask_dilation, 8)
+            self.assertEqual(defaults.diffueraser_subvideo_length, 50)
+            self.assertEqual(defaults.diffueraser_chunk_core, 150)
             self.assertEqual(defaults.diffueraser_chunk_context, 16)
-            self.assertEqual(defaults.fg_bg_dilate_px, 3)
+            self.assertEqual(defaults.fg_bg_dilate_px, 0)
             self.assertEqual(defaults.fg_shadow_px, 0)
             self.assertFalse(defaults.diffueraser_no_blend)
+            self.assertFalse(defaults.onion_peel_prior)
             self.assertFalse(defaults.no_onion_peel_prior)
+            self.assertFalse(defaults.flow_only_mask)
             self.assertFalse(defaults.no_flow_only_mask)
+            self.assertFalse(defaults.auto_bg_prompt)
             self.assertFalse(defaults.no_auto_bg_prompt)
             self.assertIsNone(defaults.diffueraser_prompt)
             self.assertIsNone(defaults.diffueraser_guidance_scale)
             self.assertFalse(defaults.multiframe_bg_fill)
             self.assertFalse(defaults.no_multiframe_bg_fill)
+            self.assertFalse(defaults.poisson_blend)
             self.assertFalse(defaults.no_poisson_blend)
 
             custom = parser.parse_args([
@@ -625,24 +629,24 @@ class TestDiffuEraserStabilize(unittest.TestCase):
                 "--diffueraser_chunk_core", "120",
                 "--diffueraser_chunk_context", "12",
                 "--diffueraser_no_blend",
-                "--no_onion_peel_prior",
-                "--no_flow_only_mask",
-                "--no_auto_bg_prompt",
+                "--onion_peel_prior",
+                "--flow_only_mask",
+                "--auto_bg_prompt",
                 "--diffueraser_prompt", "empty stone pavement",
                 "--diffueraser_guidance_scale", "3.5",
                 "--multiframe_bg_fill",
-                "--no_poisson_blend",
+                "--poisson_blend",
             ])
             self.assertEqual(custom.diffueraser_ckpt, "8-Step")
             self.assertEqual(custom.diffueraser_max_img_size, 768)
             self.assertTrue(custom.diffueraser_no_blend)
-            self.assertTrue(custom.no_onion_peel_prior)
-            self.assertTrue(custom.no_flow_only_mask)
-            self.assertTrue(custom.no_auto_bg_prompt)
+            self.assertTrue(custom.onion_peel_prior)
+            self.assertTrue(custom.flow_only_mask)
+            self.assertTrue(custom.auto_bg_prompt)
             self.assertEqual(custom.diffueraser_prompt, "empty stone pavement")
             self.assertAlmostEqual(custom.diffueraser_guidance_scale, 3.5)
             self.assertTrue(custom.multiframe_bg_fill)
-            self.assertTrue(custom.no_poisson_blend)
+            self.assertTrue(custom.poisson_blend)
         finally:
             sys.modules.pop("inference", None)
             if prev_demo is None:
@@ -1125,6 +1129,19 @@ class TestDiffuEraserStabilize(unittest.TestCase):
         # Flow-filled rim pixel (14, 22) must be False in deadzone_accum; dead-zone center (24, 32) must be True!
         self.assertFalse(bool(tracker["deadzone_accum"][2, 14, 22]))
         self.assertTrue(bool(tracker["deadzone_accum"][2, 24, 32]))
+
+        # Also verify out-of-frame near-black pixels (-1.0) marked `updated_masks=0` are reclassified as dead-zone!
+        imgs_oob = imgs_t.clone()
+        imgs_oob[:, :, :, 14, 22] = -1.0  # pure black out-of-frame sample from grid_sample zeros
+        tracker2 = _build_chunk_thumb_tracker(vid_p, msk_p)
+        ref2 = [tracker2]
+        handle2, _ = _install_onion_peel_prior_hook(pp, chunk_tracker_ref=ref2)
+        try:
+            pp.model(imgs_oob, None, masks_t, upd_t, t_len)
+        finally:
+            if handle2 is not None:
+                handle2.remove()
+        self.assertTrue(bool(tracker2["deadzone_accum"][2, 14, 22]))
 
 
 if __name__ == "__main__":
