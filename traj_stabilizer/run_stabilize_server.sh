@@ -89,7 +89,7 @@ FLYING_PIXEL_THRESH="0.08"    # Filter steep depth-ramp flying pixels before 6do
 DEPTH_WINDOW_SIZE=""
 DEPTH_OVERLAP=""
 DEPTH_VAE_CHUNK="0"
-DIFFUERASER_CKPT="4-Step"
+DIFFUERASER_CKPT="Normal CFG 4-Step"
 DIFFUERASER_MAX_IMG_SIZE="1280"
 DIFFUERASER_MASK_DILATION="0"
 DIFFUERASER_SUBVIDEO_LEN="32"
@@ -98,7 +98,11 @@ DIFFUERASER_REF_STRIDE="10"
 DIFFUERASER_CHUNK_CORE="120"
 DIFFUERASER_CHUNK_CONTEXT="16"
 DIFFUERASER_NO_BLEND="false"
+DIFFUERASER_BG_PROMPT=""
+DIFFUERASER_CFG=""
+NO_AUTO_BG_PROMPT="false"
 NO_ONION_PEEL_PRIOR="false"
+NO_FLOW_ONLY_MASK="false"
 MULTIFRAME_BG_FILL="false"
 NO_MULTIFRAME_BG_FILL="false"
 NO_POISSON_BLEND="false"
@@ -146,13 +150,17 @@ Options:
   --diffueraser-root <dir>        DiffuEraser repo root (default: auto-detect ~/preprocess/DiffuEraser or ${DATA_ROOT}/DiffuEraser)
   --diffueraser-python <python>   Optional Python binary for DiffuEraser subprocess (default: auto-detect)
   --diffueraser-weights <dir>     Optional DiffuEraser weights root (default: <DiffuEraser>/weights or checkpoints/DiffuEraser)
-  --diffueraser-ckpt <preset>     DiffuEraser PCM checkpoint preset (default: 4-Step; auto-falls back to 2-Step)
+  --diffueraser-ckpt <preset>     DiffuEraser PCM checkpoint preset (default: Normal CFG 4-Step; auto-falls back to 4-Step/2-Step)
   --diffueraser-max-img-size <px> DiffuEraser max_img_size for attempt 1 (default: 1280 = 1:1 720p; auto-fallbacks on OOM)
   --diffueraser-mask-dilation <n> DiffuEraser mask_dilation_iter (default: 0 for zero extra outward expansion)
   --diffueraser-chunk-core <n>    Outer chunk core frames for long-video DiffuEraser (default: 120)
   --diffueraser-chunk-context <n> Symmetric context frames around each DiffuEraser chunk (default: 16)
   --diffueraser-no-blend          Disable DiffuEraser internal Gaussian blending
+  --bg-prompt <text>              Manual pure-background prompt for DiffuEraser (default: auto BLIP-2 on surrounding scenery)
+  --diffueraser-cfg <float>       Override DiffuEraser CFG guidance scale (default: auto 3.5 for Normal CFG / 1.5 for 4-Step)
+  --no-auto-bg-prompt             Disable automatic BLIP-2 pure-background prompt generation
   --no-onion-peel-prior           Disable 3x3 valid-edge onion-peel prior replacement on optical-flow dead-zones
+  --no-flow-only-mask             Disable ProPainter flow-only dead-zone handoff (diffuse full hole mask)
   --multiframe-bg-fill            Enable experimental multi-frame 3D static background backfill (default: off)
   --no-multiframe-bg-fill         Disable multi-frame 3D static background backfill (default)
   --no-poisson-blend              Disable zero-expansion Harmonic/Poisson seamless blending for bg_clean.mp4
@@ -242,7 +250,11 @@ while [[ $# -gt 0 ]]; do
         --diffueraser-chunk-core)     DIFFUERASER_CHUNK_CORE="$2"; shift 2 ;;
         --diffueraser-chunk-context)  DIFFUERASER_CHUNK_CONTEXT="$2"; shift 2 ;;
         --diffueraser-no-blend)       DIFFUERASER_NO_BLEND="true"; shift ;;
+        --bg-prompt)                  DIFFUERASER_BG_PROMPT="$2"; shift 2 ;;
+        --diffueraser-cfg)            DIFFUERASER_CFG="$2"; shift 2 ;;
+        --no-auto-bg-prompt)          NO_AUTO_BG_PROMPT="true"; shift ;;
         --no-onion-peel-prior)        NO_ONION_PEEL_PRIOR="true"; shift ;;
+        --no-flow-only-mask)          NO_FLOW_ONLY_MASK="true"; shift ;;
         --multiframe-bg-fill)         MULTIFRAME_BG_FILL="true"; shift ;;
         --no-multiframe-bg-fill)      NO_MULTIFRAME_BG_FILL="true"; shift ;;
         --no-poisson-blend)           NO_POISSON_BLEND="true"; shift ;;
@@ -784,8 +796,20 @@ fi
 if [[ "${DIFFUERASER_NO_BLEND}" == "true" ]]; then
     TC_CMD+=(--diffueraser_no_blend)
 fi
+if [[ -n "${DIFFUERASER_BG_PROMPT}" ]]; then
+    TC_CMD+=(--diffueraser_prompt "${DIFFUERASER_BG_PROMPT}")
+fi
+if [[ -n "${DIFFUERASER_CFG}" ]]; then
+    TC_CMD+=(--diffueraser_guidance_scale "${DIFFUERASER_CFG}")
+fi
+if [[ "${NO_AUTO_BG_PROMPT}" == "true" ]]; then
+    TC_CMD+=(--no_auto_bg_prompt)
+fi
 if [[ "${NO_ONION_PEEL_PRIOR}" == "true" ]]; then
     TC_CMD+=(--no_onion_peel_prior)
+fi
+if [[ "${NO_FLOW_ONLY_MASK}" == "true" ]]; then
+    TC_CMD+=(--no_flow_only_mask)
 fi
 if [[ "${MULTIFRAME_BG_FILL}" == "true" ]]; then
     TC_CMD+=(--multiframe_bg_fill)

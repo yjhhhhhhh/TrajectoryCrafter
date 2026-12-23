@@ -19,6 +19,7 @@ from models.stabilize_utils import (
     aggregate_multiframe_static_background,
     align_disparity_to_colmap,
     blend_warped_with_inpaint,
+    build_background_only_caption_image,
     build_bg_exclusion_and_shadow_masks,
     build_hybrid_reference,
     center_crop_and_resize_video,
@@ -36,6 +37,7 @@ from models.stabilize_utils import (
     pad_chunk_to_cogvideo_length,
     prefill_micro_pinholes,
     probe_video_fps,
+    sanitize_background_prompt,
     scale_intrinsics,
     upsample_depth_edge_aware,
     warp_and_composite_foreground_layer,
@@ -843,8 +845,16 @@ class TrajCrafter:
                     im_rgb = im_rgb.resize((proc_w, proc_h), Image.Resampling.BILINEAR)
                 return np.asarray(im_rgb, dtype=np.float32) / 255.0
 
-        # 2. BLIP-2 captions (ONLY needed for diffusion backend; skipped completely for ProPainter)
+        # 2. BLIP-2 captions (diffusion backend + pure-background prompt for DiffuEraser)
         chunk_prompts: list[str] = []
+        diffueraser_prompt: str | None = None
+        diffueraser_neg_prompt: str = str(
+            getattr(
+                opts,
+                "diffueraser_negative_prompt",
+                "person, people, human, man, woman, pedestrian, silhouette, shadow, white fog, haze, blurry, out of focus, artifacts",
+            )
+        )
         if inpaint_backend == "diffusion":
             print(f"==> [Stabilize] Sliding windows ({len(windows)} chunks): {windows}")
             if opts.prompt is not None:
@@ -884,6 +894,72 @@ class TrajCrafter:
                         {"chunk": i, "start": s, "end": e, "prompt": p}
                         for i, ((s, e), p) in enumerate(zip(windows, chunk_prompts))
                     ],
+                    indent=2,
+                    ensure_ascii=False,
+                ),
+                encoding="utf-8",
+            )
+        elif inpaint_backend == "diffueraser" and not opts.render_only:
+            manual_de_prompt = getattr(opts, "diffueraser_prompt", None)
+            no_auto_bg_prompt = bool(getattr(opts, "no_auto_bg_prompt", False))
+            raw_blip_cap = ""
+            prompt_source = "disabled"
+            if manual_de_prompt is not None and str(manual_de_prompt).strip():
+                diffueraser_prompt = str(manual_de_prompt).strip()
+                prompt_source = "manual"
+                print(f"==> [Stabilize] Using manual DiffuEraser background prompt: {diffueraser_prompt}")
+            elif not no_auto_bg_prompt:
+                mid_global = n_frames // 2
+                fg_mid_np = (
+                    fg_mask_n1hw[mid_global, 0].cpu().numpy()
+                    if (use_fg_decouple and fg_mask_n1hw is not None)
+                    else None
+                )
+                bg_only_img = build_background_only_caption_image(
+                    _load_caption_frame(mid_global), fg_mid_np
+                )
+                try:
+                    print(
+                        f"==> [Stabilize] Running BLIP-2 on person-free surrounding scenery "
+                        f"(frame {mid_global}) for DiffuEraser background prompt..."
+                    )
+                    self.caption_processor = AutoProcessor.from_pretrained(opts.blip_path)
+                    self.captioner = Blip2ForConditionalGeneration.from_pretrained(
+                        opts.blip_path, torch_dtype=torch.float16
+                    ).to(opts.device)
+                    raw_blip_cap = self.get_caption(opts, bg_only_img)
+                    diffueraser_prompt = sanitize_background_prompt(
+                        raw_blip_cap,
+                        fg_prompt=str(getattr(opts, "fg_prompt", "person")),
+                    )
+                    prompt_source = "blip2_bg_only"
+                    print(f"    BLIP-2 raw scenery caption : {raw_blip_cap}")
+                    print(f"    DiffuEraser clean prompt   : {diffueraser_prompt}")
+                except Exception as exc:
+                    diffueraser_prompt = sanitize_background_prompt(None)
+                    prompt_source = f"fallback ({type(exc).__name__})"
+                    print(
+                        f"==> [Stabilize] [WARN] BLIP-2 background captioning unavailable ({exc}); "
+                        f"using neutral background prompt: {diffueraser_prompt}"
+                    )
+                finally:
+                    if getattr(self, "caption_processor", None) is not None:
+                        del self.caption_processor
+                        self.caption_processor = None
+                    if getattr(self, "captioner", None) is not None:
+                        del self.captioner
+                        self.captioner = None
+                    gc.collect()
+                    torch.cuda.empty_cache()
+
+            (Path(opts.save_dir) / "diffueraser_prompt.json").write_text(
+                json.dumps(
+                    {
+                        "source": prompt_source,
+                        "raw_blip2_caption": raw_blip_cap,
+                        "prompt": diffueraser_prompt,
+                        "negative_prompt": diffueraser_neg_prompt,
+                    },
                     indent=2,
                     ensure_ascii=False,
                 ),
@@ -1330,7 +1406,7 @@ class TrajCrafter:
                     python_exe=getattr(opts, "diffueraser_python", None),
                     weights_dir=Path(de_weights_opt) if de_weights_opt else None,
                     propainter_weights_fallback=Path(pp_fallback_opt) if pp_fallback_opt else None,
-                    ckpt=str(getattr(opts, "diffueraser_ckpt", "4-Step")),
+                    ckpt=str(getattr(opts, "diffueraser_ckpt", "Normal CFG 4-Step")),
                     max_img_size=int(getattr(opts, "diffueraser_max_img_size", 1280)),
                     mask_dilate=de_pre_dilate,
                     diffueraser_mask_dilation=de_iter_dilate,
@@ -1347,6 +1423,10 @@ class TrajCrafter:
                         and not bool(getattr(opts, "diffueraser_no_blend", False))
                     ),
                     onion_peel_prior=not bool(getattr(opts, "no_onion_peel_prior", False)),
+                    flow_only_prior_mask=not bool(getattr(opts, "no_flow_only_mask", False)),
+                    prompt=diffueraser_prompt,
+                    negative_prompt=diffueraser_neg_prompt,
+                    guidance_scale=getattr(opts, "diffueraser_guidance_scale", None),
                     keep_attempts=keep_intermediate,
                 )
                 pp_inpainted, inpaint_meta = run_diffueraser_inpainting(

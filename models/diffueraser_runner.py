@@ -48,7 +48,7 @@ class DiffuEraserRunConfig:
     worker_script: Path | None = None
     weights_dir: Path | None = None
     propainter_weights_fallback: Path | None = None
-    ckpt: str = "4-Step"
+    ckpt: str = "Normal CFG 4-Step"
     max_img_size: int = 1280
     mask_dilate: int = 0
     diffueraser_mask_dilation: int = 0
@@ -62,6 +62,10 @@ class DiffuEraserRunConfig:
     seed: int = 42
     blended: bool = False
     onion_peel_prior: bool = True
+    flow_only_prior_mask: bool = True
+    prompt: str | None = None
+    negative_prompt: str | None = None
+    guidance_scale: float | None = None
     keep_attempts: bool = False
     retry_settings: list[tuple[int, int, int, int]] | None = None
 
@@ -628,6 +632,7 @@ def run_diffueraser_inpainting(
             vid_mp4 = chunk_dir / "input_video.mp4"
             msk_mp4 = chunk_dir / "input_mask.mp4"
             pri_mp4 = chunk_dir / "priori.mp4"
+            dz_msk_mp4 = chunk_dir / "deadzone_mask.mp4"
             out_mp4 = chunk_dir / "diffueraser_result.mp4"
 
             vid_slice = base_rgb_u8[chunk.work_start : chunk.work_end]
@@ -672,6 +677,7 @@ def run_diffueraser_inpainting(
                     "video_mp4": str(vid_mp4),
                     "mask_mp4": str(msk_mp4),
                     "priori_mp4": str(pri_mp4),
+                    "deadzone_mask_mp4": str(dz_msk_mp4),
                     "output_mp4": str(out_mp4),
                     "num_frames": int(vid_slice.shape[0]),
                 }
@@ -738,6 +744,14 @@ def run_diffueraser_inpainting(
             cmd.append("--no_blend")
         if not cfg.onion_peel_prior:
             cmd.append("--no_onion_peel_prior")
+        if not cfg.flow_only_prior_mask:
+            cmd.append("--no_flow_only_mask")
+        if cfg.prompt and str(cfg.prompt).strip():
+            cmd.extend(["--prompt", str(cfg.prompt).strip()])
+        if cfg.negative_prompt and str(cfg.negative_prompt).strip():
+            cmd.extend(["--negative_prompt", str(cfg.negative_prompt).strip()])
+        if cfg.guidance_scale is not None:
+            cmd.extend(["--guidance_scale", str(float(cfg.guidance_scale))])
 
         rc, stdout = _run_streaming_subprocess(cmd, cwd=root)
         (attempt_dir / "diffueraser.log").write_text(stdout, encoding="utf-8")
@@ -830,6 +844,10 @@ def run_diffueraser_inpainting(
                 "ref_stride": ref_stride,
                 "blended": bool(cfg.blended),
                 "onion_peel_prior": bool(cfg.onion_peel_prior),
+                "flow_only_prior_mask": bool(cfg.flow_only_prior_mask),
+                "prompt": cfg.prompt,
+                "negative_prompt": cfg.negative_prompt,
+                "guidance_scale": cfg.guidance_scale,
                 "chunk_core_frames": int(cfg.chunk_core_frames),
                 "chunk_context_frames": int(cfg.chunk_context_frames),
                 "num_chunks": len(chunks),

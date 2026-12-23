@@ -274,14 +274,298 @@ def onion_peel_3x3_inpaint_bchw(
     return cur
 
 
-def _install_onion_peel_prior_hook(propainter) -> tuple[object | None, dict[str, int]]:
+def _read_video_rgb_thwc(mp4_path: str | Path) -> "np.ndarray":
+    """Read an MP4 video into uint8 RGB `[T, H, W, 3]` with torchvision -> cv2 -> ffmpeg fallback."""
+    import subprocess
+    import numpy as np
+
+    p = str(mp4_path)
+    try:
+        import torchvision
+
+        vframes, _, _ = torchvision.io.read_video(p, pts_unit="sec", output_format="THWC")
+        if vframes.numel() > 0:
+            return vframes.numpy().astype(np.uint8, copy=False)
+    except Exception:
+        pass
+
+    try:
+        import cv2
+
+        cap = cv2.VideoCapture(p)
+        if cap.isOpened():
+            frames = []
+            while True:
+                ok, bgr = cap.read()
+                if not ok:
+                    break
+                frames.append(cv2.cvtColor(bgr, cv2.COLOR_BGR2RGB))
+            cap.release()
+            if frames:
+                return np.stack(frames, axis=0).astype(np.uint8, copy=False)
+    except Exception:
+        pass
+
+    ffprobe = shutil.which("ffprobe")
+    ffmpeg = shutil.which("ffmpeg")
+    if ffprobe and ffmpeg:
+        probe = subprocess.check_output(
+            [
+                ffprobe,
+                "-v",
+                "error",
+                "-select_streams",
+                "v:0",
+                "-show_entries",
+                "stream=width,height",
+                "-of",
+                "csv=p=0:s=x",
+                p,
+            ]
+        ).decode().strip().splitlines()[0].split("x")
+        w, h = int(probe[0]), int(probe[1])
+        raw = subprocess.check_output(
+            [ffmpeg, "-v", "error", "-i", p, "-f", "rawvideo", "-pix_fmt", "rgb24", "-"]
+        )
+        n = len(raw) // (w * h * 3)
+        return np.frombuffer(raw[: n * w * h * 3], dtype=np.uint8).reshape(n, h, w, 3).copy()
+
+    raise RuntimeError(f"Unable to decode video: {p}")
+
+
+def _write_mask_video_mp4(masks_thw_u8: "np.ndarray", dst_path: str | Path, fps: int = 25) -> None:
+    """Write binary `[T, H, W]` uint8 mask (0 or 255) as RGB MP4 with exact integer FPS."""
+    import subprocess
+    import numpy as np
+    import torch
+
+    arr = np.repeat(np.ascontiguousarray(masks_thw_u8, dtype=np.uint8)[..., None], 3, axis=-1)
+    dst = Path(dst_path)
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    try:
+        import torchvision
+
+        torchvision.io.write_video(
+            str(dst),
+            torch.from_numpy(arr),
+            fps=int(fps),
+            video_codec="h264",
+            options={"crf": "10"},
+        )
+        return
+    except Exception:
+        pass
+
+    try:
+        import cv2
+
+        _, h, w, _ = arr.shape
+        writer = cv2.VideoWriter(str(dst), cv2.VideoWriter_fourcc(*"mp4v"), float(fps), (w, h))
+        if writer.isOpened():
+            for t in range(arr.shape[0]):
+                writer.write(arr[t])
+            writer.release()
+            return
+    except Exception:
+        pass
+
+    ffmpeg = shutil.which("ffmpeg")
+    if ffmpeg:
+        _, h, w, _ = arr.shape
+        subprocess.run(
+            [
+                ffmpeg,
+                "-y",
+                "-v",
+                "error",
+                "-f",
+                "rawvideo",
+                "-pix_fmt",
+                "rgb24",
+                "-s",
+                f"{w}x{h}",
+                "-r",
+                str(int(fps)),
+                "-i",
+                "pipe:0",
+                "-c:v",
+                "libx264",
+                "-crf",
+                "10",
+                "-pix_fmt",
+                "yuv420p",
+                str(dst),
+            ],
+            input=arr.tobytes(),
+            check=True,
+        )
+        return
+    raise RuntimeError(f"Unable to encode mask video: {dst}")
+
+
+class _PromptInjectingPipelineProxy:
+    """Transparent proxy around `StableDiffusionDiffuEraserPipeline` that injects
+    pure-background `prompt`, `negative_prompt`, and `guidance_scale` on every call
+    while forwarding all attribute lookups (`vae`, `unet`, `scheduler`, `.to(...)`, etc.).
+    """
+
+    def __init__(
+        self,
+        pipe: object,
+        *,
+        prompt: str | None = None,
+        negative_prompt: str | None = None,
+        guidance_scale: float | None = None,
+    ) -> None:
+        import inspect
+
+        self._pipe = pipe
+        self._prompt = prompt.strip() if isinstance(prompt, str) and prompt.strip() else None
+        self._neg_prompt = (
+            negative_prompt.strip()
+            if isinstance(negative_prompt, str) and negative_prompt.strip()
+            else None
+        )
+        self._guidance = float(guidance_scale) if guidance_scale is not None else None
+        self.call_count = 0
+        self.last_kwargs: dict[str, object] = {}
+
+        try:
+            sig = inspect.signature(pipe.__call__)  # type: ignore[attr-defined]
+            has_var_kw = any(
+                p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()
+            )
+            self._accepts_prompt = has_var_kw or ("prompt" in sig.parameters)
+            self._accepts_neg = has_var_kw or ("negative_prompt" in sig.parameters)
+            self._accepts_gs = has_var_kw or ("guidance_scale" in sig.parameters)
+        except Exception:
+            self._accepts_prompt = True
+            self._accepts_neg = True
+            self._accepts_gs = True
+
+    def __getattr__(self, name: str):
+        return getattr(self._pipe, name)
+
+    def __call__(self, *args, **kwargs):
+        call_args = list(args)
+        kw = dict(kwargs)
+        orig_p = kw.get("prompt", None)
+        if self._prompt is not None and self._accepts_prompt:
+            if call_args and isinstance(call_args[0], (str, list)) and "prompt" not in kw:
+                orig_p = call_args[0]
+                if isinstance(orig_p, list):
+                    call_args[0] = [self._prompt] * len(orig_p)
+                else:
+                    call_args[0] = self._prompt
+            elif isinstance(orig_p, list):
+                kw["prompt"] = [self._prompt] * len(orig_p)
+            else:
+                kw["prompt"] = self._prompt
+
+        eff_gs = self._guidance if self._guidance is not None else kw.get("guidance_scale", None)
+        if self._guidance is not None and self._accepts_gs:
+            kw["guidance_scale"] = self._guidance
+
+        if (
+            self._neg_prompt is not None
+            and self._accepts_neg
+            and eff_gs is not None
+            and float(eff_gs) > 1.0
+        ):
+            cur_p = kw.get("prompt", call_args[0] if call_args and isinstance(call_args[0], (str, list)) else orig_p)
+            if isinstance(cur_p, list):
+                kw["negative_prompt"] = [self._neg_prompt] * len(cur_p)
+            else:
+                kw["negative_prompt"] = self._neg_prompt
+
+        self.call_count += 1
+        self.last_kwargs = {
+            "prompt": kw.get("prompt", call_args[0] if call_args and isinstance(call_args[0], (str, list)) else None),
+            "negative_prompt": kw.get("negative_prompt"),
+            "guidance_scale": kw.get("guidance_scale"),
+        }
+        return self._pipe(*call_args, **kw)  # type: ignore[operator]
+
+
+def _install_diffueraser_prompt_proxy(
+    video_inpainting_sd: object,
+    *,
+    prompt: str | None,
+    negative_prompt: str | None,
+    guidance_scale: float | None,
+) -> _PromptInjectingPipelineProxy | None:
+    pipe = getattr(video_inpainting_sd, "pipeline", None)
+    if pipe is None or not callable(pipe):
+        return None
+    proxy = _PromptInjectingPipelineProxy(
+        pipe,
+        prompt=prompt,
+        negative_prompt=negative_prompt,
+        guidance_scale=guidance_scale,
+    )
+    setattr(video_inpainting_sd, "pipeline", proxy)
+    return proxy
+
+
+def _build_chunk_thumb_tracker(video_mp4: str | Path, mask_mp4: str | Path) -> dict[str, object] | None:
+    """Prepare lightweight 16x16 masked grayscale signatures for exact frame-index matching
+    of ProPainter sliding windows so we can extract per-frame `deadzone_mask` accurately.
+    """
+    import numpy as np
+    import torch
+    import torch.nn.functional as F
+
+    try:
+        vid_u8 = _read_video_rgb_thwc(video_mp4)
+        msk_u8 = _read_video_rgb_thwc(mask_mp4)[..., 0]
+    except Exception:
+        return None
+    n_f = min(len(vid_u8), len(msk_u8))
+    if n_f <= 0:
+        return None
+    vid_u8 = vid_u8[:n_f]
+    msk_u8 = (msk_u8[:n_f] > 127).astype(np.uint8)
+    h, w = vid_u8.shape[1:3]
+
+    # Compute 16x16 valid-only gray thumbnails in [-1, 1] matching ProPainter's `selected_imgs`
+    gray = (
+        torch.from_numpy(vid_u8.astype(np.float32)).mean(dim=-1, keepdim=True).permute(0, 3, 1, 2)
+        / 127.5
+        - 1.0
+    )
+    valid = torch.from_numpy((msk_u8 == 0).astype(np.float32)).unsqueeze(1)
+    v_th = F.interpolate(valid, size=(16, 16), mode="area")
+    g_th = F.interpolate(gray * valid, size=(16, 16), mode="area") / v_th.clamp_min(1e-4)
+    g_th = torch.where(v_th > 0.25, g_th, torch.zeros_like(g_th))
+
+    return {
+        "num_frames": n_f,
+        "height": h,
+        "width": w,
+        "orig_masks": msk_u8,  # [T, H, W] uint8 (0 or 1)
+        "ref_thumbs": g_th.reshape(n_f, -1),  # [T, 256] float32 CPU
+        "ref_valid": (v_th.reshape(n_f, -1) > 0.25),  # [T, 256] bool CPU
+        "deadzone_accum": np.ones((n_f, h, w), dtype=np.bool_),  # intersected across windows
+        "seen_counts": np.zeros((n_f,), dtype=np.int32),
+        "max_match_err": 0.0,
+    }
+
+
+def _install_onion_peel_prior_hook(
+    propainter,
+    chunk_tracker_ref: list[dict[str, object] | None] | None = None,
+) -> tuple[object | None, dict[str, int]]:
     """Attach a non-invasive forward hook to ProPainter's InpaintGenerator so:
     1. Valid background pixels and optical-flow-propagated real pixels (`updated_masks == 0`)
        are preserved cleanly without global Transformer sky-bleed contamination;
     2. Dead-zone hole pixels that optical flow could NOT recover (`updated_masks == 1`) are
-       filled strictly outward-from-valid-edge via `onion_peel_3x3_inpaint_bchw`.
+       filled strictly outward-from-valid-edge via `onion_peel_3x3_inpaint_bchw`;
+    3. Optionally records per-frame `deadzone_mask` in `chunk_tracker_ref[0]` so Stage 2
+       DiffuEraser can inpaint ONLY the optical-flow dead-zone using the background prompt.
     """
+    import numpy as np
     import torch
+    import torch.nn.functional as F
 
     stats: dict[str, int] = {
         "hooked": 0,
@@ -355,8 +639,54 @@ def _install_onion_peel_prior_hook(propainter) -> tuple[object | None, dict[str,
         stats["flow_filled_px"] += int(flow_filled.sum().item())
         stats["onion_filled_px"] += int(dead_zone.sum().item())
 
+        # Record frame-aligned dead-zone masks for flow-only Stage 1 -> DiffuEraser Stage 2 handoff
+        tracker = chunk_tracker_ref[0] if (chunk_tracker_ref and chunk_tracker_ref[0]) else None
+        if tracker is not None and bsz == 1:
+            n_ref = int(tracker["num_frames"])
+            th_h = int(tracker["height"])
+            th_w = int(tracker["width"])
+            ref_thumbs = tracker["ref_thumbs"]  # [n_ref, 256]
+            ref_valid = tracker["ref_valid"]    # [n_ref, 256]
+            dz_accum = tracker["deadzone_accum"]
+            seen_cnt = tracker["seen_counts"]
+
+            with torch.no_grad():
+                val_f = (~orig_hole).float()
+                gray_loc = loc_imgs.float().mean(dim=1, keepdim=True)
+                v_th = F.interpolate(val_f, size=(16, 16), mode="area")
+                g_th = F.interpolate(gray_loc * val_f, size=(16, 16), mode="area") / v_th.clamp_min(1e-4)
+                g_th_cpu = g_th.reshape(l_t, -1).cpu()
+                v_th_cpu = (v_th.reshape(l_t, -1).cpu() > 0.25)
+
+                dz_f = dead_zone.float()
+                if (h, w) != (th_h, th_w):
+                    dz_f = F.interpolate(dz_f, size=(th_h, th_w), mode="nearest")
+                dz_np = (dz_f[:, 0].cpu().numpy() > 0.5)
+
+                prev_idx: int | None = None
+                for k in range(l_t):
+                    shared = ref_valid & v_th_cpu[k : k + 1]  # [n_ref, 256]
+                    cnt = shared.float().sum(dim=1).clamp_min(1.0)
+                    dists = ((ref_thumbs - g_th_cpu[k : k + 1]).abs() * shared.float()).sum(dim=1) / cnt
+                    min_d = float(dists.min().item())
+                    if prev_idx is not None and (prev_idx + 1) < n_ref and float(dists[prev_idx + 1].item()) <= min_d + 0.015:
+                        best_f = prev_idx + 1
+                    else:
+                        best_f = int(torch.argmin(dists).item())
+                    match_err = float(dists[best_f].item())
+                    if match_err > float(tracker["max_match_err"]):
+                        tracker["max_match_err"] = match_err
+                    # Intersect: if optical flow filled a pixel in any window, keep it flow-filled.
+                    if seen_cnt[best_f] == 0:
+                        dz_accum[best_f] = dz_np[k]
+                    else:
+                        dz_accum[best_f] &= dz_np[k]
+                    seen_cnt[best_f] += 1
+                    prev_idx = best_f
+
         if not bool(dead_zone.any()):
-            return output
+            # Still preserve pure optical-flow pixels on `orig_hole` without Transformer blur/bleed
+            return torch.where(orig_hole.expand_as(output), loc_imgs, output)
 
         # Grow dead-zone strictly outward from valid original + flow-propagated pixels (`loc_imgs`)
         # so global Transformer sky-bleed cannot contaminate either dead-zone or adjacent flow pixels.
@@ -395,6 +725,10 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--seed", type=int, default=42)
     p.add_argument("--no_blend", action="store_true", default=False)
     p.add_argument("--no_onion_peel_prior", action="store_true", default=False)
+    p.add_argument("--no_flow_only_mask", action="store_true", default=False)
+    p.add_argument("--prompt", type=str, default=None)
+    p.add_argument("--negative_prompt", type=str, default=None)
+    p.add_argument("--guidance_scale", type=float, default=None)
     return p.parse_args()
 
 
@@ -439,12 +773,17 @@ def main() -> None:
         propainter = pp_mod.Propainter(args.propainter_model_dir, device=device)
         onion_handle = None
         onion_stats: dict[str, int] = {"hooked": 0}
+        chunk_tracker_ref: list[dict[str, object] | None] = [None]
+        want_flow_only_mask = (not bool(args.no_flow_only_mask)) and (not bool(args.no_onion_peel_prior))
+        chunk_deadzone_ready: dict[int, tuple[str, int]] = {}
         if not bool(args.no_onion_peel_prior):
-            onion_handle, onion_stats = _install_onion_peel_prior_hook(propainter)
+            onion_handle, onion_stats = _install_onion_peel_prior_hook(
+                propainter, chunk_tracker_ref=chunk_tracker_ref if want_flow_only_mask else None
+            )
             if onion_stats.get("hooked"):
                 print(
-                    "[DiffuEraserWorker] Installed 3x3 valid-edge onion-peel prior hook for "
-                    "optical-flow dead-zone holes.",
+                    "[DiffuEraserWorker] Installed ProPainter optical-flow-only + 3x3 valid-edge "
+                    "onion-peel prior hook.",
                     flush=True,
                 )
         for ch in chunks:
@@ -455,6 +794,11 @@ def main() -> None:
                 f"({n_f} frames, subvideo={args.subvideo_length})...",
                 flush=True,
             )
+            if want_flow_only_mask and onion_stats.get("hooked") and ch.get("deadzone_mask_mp4"):
+                chunk_tracker_ref[0] = _build_chunk_thumb_tracker(ch["video_mp4"], ch["mask_mp4"])
+            else:
+                chunk_tracker_ref[0] = None
+
             propainter.forward(
                 ch["video_mp4"],
                 ch["mask_mp4"],
@@ -466,6 +810,40 @@ def main() -> None:
                 mask_dilation=int(args.mask_dilation_iter),
                 save_fps=int(args.fps),
             )
+
+            tracker = chunk_tracker_ref[0]
+            chunk_tracker_ref[0] = None
+            if tracker is not None and ch.get("deadzone_mask_mp4"):
+                import numpy as np
+                import torch.nn.functional as F
+
+                seen_cnt = tracker["seen_counts"]
+                max_err = float(tracker["max_match_err"])
+                if bool((seen_cnt > 0).all()) and max_err <= 0.08:
+                    orig_m = tracker["orig_masks"] > 0  # [T, H, W] bool
+                    dz_m = tracker["deadzone_accum"] & orig_m
+                    # Dilate dead-zone by 2px strictly inside `orig_m` for smooth flow<->diffusion seam
+                    dz_t = torch.from_numpy(dz_m.astype(np.float32)).unsqueeze(1)
+                    dz_d = (F.max_pool2d(dz_t, kernel_size=5, stride=1, padding=2) > 0.5)[:, 0].numpy()
+                    dz_final = (dz_d & orig_m).astype(np.uint8) * 255
+                    dz_px = int((dz_final > 127).sum())
+                    orig_px = max(1, int(orig_m.sum()))
+                    _write_mask_video_mp4(dz_final, ch["deadzone_mask_mp4"], fps=int(args.fps))
+                    chunk_deadzone_ready[int(ch["chunk_idx"])] = (str(ch["deadzone_mask_mp4"]), dz_px)
+                    print(
+                        f"[DiffuEraserWorker]   Chunk {ch['chunk_idx'] + 1} flow-only handoff ready: "
+                        f"flow_filled={100.0 * (1.0 - dz_px / orig_px):.1f}%, "
+                        f"diffueraser_deadzone={100.0 * dz_px / orig_px:.1f}% (max_match_err={max_err:.4f}).",
+                        flush=True,
+                    )
+                else:
+                    print(
+                        f"[DiffuEraserWorker]   Chunk {ch['chunk_idx'] + 1} deadzone alignment check "
+                        f"(seen={int((seen_cnt > 0).sum())}/{len(seen_cnt)}, max_err={max_err:.4f}); "
+                        f"falling back to full chunk mask.",
+                        flush=True,
+                    )
+
             torch.cuda.empty_cache()
 
         if onion_handle is not None:
@@ -474,8 +852,8 @@ def main() -> None:
             fl_pct = 100.0 * float(onion_stats.get("flow_filled_px", 0)) / float(tot_h)
             on_pct = 100.0 * float(onion_stats.get("onion_filled_px", 0)) / float(tot_h)
             print(
-                f"[DiffuEraserWorker] 3x3 onion-peel prior summary: windows={onion_stats.get('calls', 0)}, "
-                f"flow_filled={fl_pct:.1f}%, onion_peel_deadzone={on_pct:.1f}%.",
+                f"[DiffuEraserWorker] ProPainter flow-only summary: windows={onion_stats.get('calls', 0)}, "
+                f"flow_filled={fl_pct:.1f}%, deadzone_for_diffueraser={on_pct:.1f}%.",
                 flush=True,
             )
 
@@ -486,7 +864,16 @@ def main() -> None:
         # ---------------- Stage 2: DiffuEraser diffusion for all chunks ----------------
         # Auto-fallback along ["4-Step", "2-Step"] if requested PCM file is not downloaded.
         eff_ckpt = str(args.ckpt)
-        eff_guidance: float | None = None
+        eff_guidance: float | None = (
+            float(args.guidance_scale) if args.guidance_scale is not None else None
+        )
+        eff_prompt = args.prompt.strip() if isinstance(args.prompt, str) and args.prompt.strip() else None
+        eff_neg = (
+            args.negative_prompt.strip()
+            if isinstance(args.negative_prompt, str) and args.negative_prompt.strip()
+            else None
+        )
+
         if hasattr(de_mod, "checkpoints") and eff_ckpt in de_mod.checkpoints:
             ckpt_info = de_mod.checkpoints[eff_ckpt]
             ckpt_fname = ckpt_info[0].format("sd15")
@@ -505,16 +892,31 @@ def main() -> None:
                         eff_ckpt = fb_ckpt
                         ckpt_info = de_mod.checkpoints[eff_ckpt]
                         break
-            # Respect non-zero guidance_scale for "Normal CFG ..." presets (upstream hardcodes 0 in __init__).
-            if len(ckpt_info) >= 3 and float(ckpt_info[2]) > 0.0:
-                eff_guidance = float(ckpt_info[2])
+            if eff_guidance is None:
+                is_normal_cfg = "normal" in eff_ckpt.lower() or (
+                    len(ckpt_info) >= 3 and float(ckpt_info[2]) > 2.0
+                )
+                if is_normal_cfg:
+                    # Cap video CFG at 3.5 by default for crisp background texture without temporal flicker.
+                    eff_guidance = 3.5
+                elif eff_prompt is not None and "4-step" in eff_ckpt.lower():
+                    # Gentle small-CFG (1.5) lets the BLIP-2 background prompt guide 4-Step smallcfg safely.
+                    eff_guidance = 1.5
+                else:
+                    eff_guidance = 0.0
 
         print(
             f"[DiffuEraserWorker] Stage 2/2: Loading DiffuEraser (ckpt={eff_ckpt}, "
             f"guidance={eff_guidance}, max_img_size={args.max_img_size}, "
-            f"mask_dilation={args.mask_dilation_iter}, blended={not bool(args.no_blend)})...",
+            f"mask_dilation={args.mask_dilation_iter}, blended={not bool(args.no_blend)}, "
+            f"flow_only_chunks={len(chunk_deadzone_ready)}/{len(chunks)})...",
             flush=True,
         )
+        if eff_prompt:
+            print(f"[DiffuEraserWorker]   Background prompt : {eff_prompt}", flush=True)
+        if eff_neg and eff_guidance is not None and eff_guidance > 1.0:
+            print(f"[DiffuEraserWorker]   Negative prompt   : {eff_neg}", flush=True)
+
         video_inpainting_sd = de_mod.DiffuEraser(
             device,
             args.base_model_path,
@@ -522,27 +924,62 @@ def main() -> None:
             args.diffueraser_path,
             ckpt=eff_ckpt,
         )
+        prompt_proxy = _install_diffueraser_prompt_proxy(
+            video_inpainting_sd,
+            prompt=eff_prompt,
+            negative_prompt=eff_neg,
+            guidance_scale=eff_guidance,
+        )
         for ch in chunks:
+            ch_id = int(ch["chunk_idx"])
             n_f = int(ch["num_frames"])
             vid_len_sec = int(math.ceil(float(n_f) / float(max(1, args.fps)))) + 2
+
+            in_vid_mp4 = ch["video_mp4"]
+            in_msk_mp4 = ch["mask_mp4"]
+            if ch_id in chunk_deadzone_ready:
+                dz_mp4, dz_px = chunk_deadzone_ready[ch_id]
+                if dz_px == 0:
+                    print(
+                        f"[DiffuEraserWorker]   Diffusion chunk {ch_id + 1}/{len(chunks)}: "
+                        f"100% filled by ProPainter optical flow; copying prior directly.",
+                        flush=True,
+                    )
+                    shutil.copy2(ch["priori_mp4"], ch["output_mp4"])
+                    continue
+                # Use a separate copy of ProPainter's optical-flow-filled video as context so
+                # upstream's `os.remove(priori)` never touches `validation_image`, and diffuse ONLY dead-zone!
+                flow_vid_mp4 = str(Path(ch["priori_mp4"]).with_name("flow_prior_video.mp4"))
+                shutil.copy2(ch["priori_mp4"], flow_vid_mp4)
+                in_vid_mp4 = flow_vid_mp4
+                in_msk_mp4 = dz_mp4
+
             print(
-                f"[DiffuEraserWorker]   Diffusion chunk {ch['chunk_idx'] + 1}/{len(chunks)} "
-                f"({n_f} frames, max_img_size={args.max_img_size})...",
+                f"[DiffuEraserWorker]   Diffusion chunk {ch_id + 1}/{len(chunks)} "
+                f"({n_f} frames, max_img_size={args.max_img_size}, "
+                f"mask={'deadzone' if ch_id in chunk_deadzone_ready else 'full'})...",
                 flush=True,
             )
             video_inpainting_sd.forward(
-                ch["video_mp4"],
-                ch["mask_mp4"],
+                in_vid_mp4,
+                in_msk_mp4,
                 ch["priori_mp4"],
                 ch["output_mp4"],
                 max_img_size=int(args.max_img_size),
                 video_length=vid_len_sec,
                 mask_dilation_iter=int(args.mask_dilation_iter),
-                seed=int(args.seed) + int(ch["chunk_idx"]),
+                seed=int(args.seed) + ch_id,
                 guidance_scale=eff_guidance,
                 blended=not bool(args.no_blend),
             )
             torch.cuda.empty_cache()
+
+        if prompt_proxy is not None and prompt_proxy.call_count > 0:
+            print(
+                f"[DiffuEraserWorker] Prompt proxy injected into {prompt_proxy.call_count} "
+                f"pipeline call(s) (guidance={prompt_proxy.last_kwargs.get('guidance_scale')}).",
+                flush=True,
+            )
 
         del video_inpainting_sd
         gc.collect()

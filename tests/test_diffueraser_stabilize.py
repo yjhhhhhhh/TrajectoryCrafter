@@ -595,7 +595,7 @@ class TestDiffuEraserStabilize(unittest.TestCase):
             parser = inf.get_parser()
             defaults = parser.parse_args([])
             self.assertEqual(defaults.inpaint_backend, "diffueraser")
-            self.assertEqual(defaults.diffueraser_ckpt, "4-Step")
+            self.assertEqual(defaults.diffueraser_ckpt, "Normal CFG 4-Step")
             self.assertEqual(defaults.diffueraser_max_img_size, 1280)
             self.assertEqual(defaults.diffueraser_mask_dilation, 0)
             self.assertEqual(defaults.diffueraser_subvideo_length, 32)
@@ -605,6 +605,10 @@ class TestDiffuEraserStabilize(unittest.TestCase):
             self.assertEqual(defaults.fg_shadow_px, 0)
             self.assertFalse(defaults.diffueraser_no_blend)
             self.assertFalse(defaults.no_onion_peel_prior)
+            self.assertFalse(defaults.no_flow_only_mask)
+            self.assertFalse(defaults.no_auto_bg_prompt)
+            self.assertIsNone(defaults.diffueraser_prompt)
+            self.assertIsNone(defaults.diffueraser_guidance_scale)
             self.assertFalse(defaults.multiframe_bg_fill)
             self.assertFalse(defaults.no_multiframe_bg_fill)
             self.assertFalse(defaults.no_poisson_blend)
@@ -622,6 +626,10 @@ class TestDiffuEraserStabilize(unittest.TestCase):
                 "--diffueraser_chunk_context", "12",
                 "--diffueraser_no_blend",
                 "--no_onion_peel_prior",
+                "--no_flow_only_mask",
+                "--no_auto_bg_prompt",
+                "--diffueraser_prompt", "empty stone pavement",
+                "--diffueraser_guidance_scale", "3.5",
                 "--multiframe_bg_fill",
                 "--no_poisson_blend",
             ])
@@ -629,6 +637,10 @@ class TestDiffuEraserStabilize(unittest.TestCase):
             self.assertEqual(custom.diffueraser_max_img_size, 768)
             self.assertTrue(custom.diffueraser_no_blend)
             self.assertTrue(custom.no_onion_peel_prior)
+            self.assertTrue(custom.no_flow_only_mask)
+            self.assertTrue(custom.no_auto_bg_prompt)
+            self.assertEqual(custom.diffueraser_prompt, "empty stone pavement")
+            self.assertAlmostEqual(custom.diffueraser_guidance_scale, 3.5)
             self.assertTrue(custom.multiframe_bg_fill)
             self.assertTrue(custom.no_poisson_blend)
         finally:
@@ -964,6 +976,155 @@ class TestDiffuEraserStabilize(unittest.TestCase):
         finally:
             if handle is not None:
                 handle.remove()
+
+    # ------------------------------------------------------------------
+    # 14. Poisson blend: zero synthetic grain & no upward brightening on bright holes
+    # ------------------------------------------------------------------
+    def test_poisson_no_upward_bright_overshoot_and_no_grain(self) -> None:
+        from models.stabilize_utils import harmonic_poisson_blend_batch
+
+        b, h, w = 1, 64, 64
+        # Real sidewalk = 185/255 (with crisp texture exterior); SD1.5 VAE darkened exterior to 178/255
+        # while brightening the hole interior to 199/255!
+        valid_rgb = torch.full((b, 3, h, w), 185.0 / 255.0, dtype=torch.float32)
+        valid_rgb[:, :, :, ::2] += 10.0 / 255.0  # crisp exterior texture so old grain code would have triggered!
+        valid_rgb = valid_rgb.clamp(0.0, 1.0)
+        valid_mask = torch.ones((b, 1, h, w), dtype=torch.float32)
+        valid_mask[:, :, 16:48, 16:48] = 0.0
+
+        inpaint_bright = torch.full((b, 3, h, w), 178.0 / 255.0, dtype=torch.float32)
+        inpaint_bright[:, :, 16:48, 16:48] = 199.0 / 255.0
+
+        out_bright = harmonic_poisson_blend_batch(valid_rgb, valid_mask, inpaint_bright)
+        hole_vals = out_bright[0, :, 20:44, 20:44] * 255.0
+        # 1) Must NEVER push bright 199 patch upward to 202+!
+        self.assertLessEqual(float(hole_vals.max().item()), 199.2)
+        # 2) Must have ZERO artificial grain speckles (constant 199 stays flat, std < 0.05!)
+        self.assertLess(float(hole_vals.std().item()), 0.05)
+
+        # 3) Dark hole patch (150/255 vs ~190/255 surrounding) MUST still lift smoothly!
+        inpaint_dark = torch.full((b, 3, h, w), 150.0 / 255.0, dtype=torch.float32)
+        out_dark = harmonic_poisson_blend_batch(valid_rgb, valid_mask, inpaint_dark)
+        dark_lifted = float((out_dark[0, :, 24:40, 24:40] * 255.0).mean().item())
+        self.assertGreater(dark_lifted, 182.0)
+
+    # ------------------------------------------------------------------
+    # 15. BLIP-2 person-free background crop & prompt sanitization
+    # ------------------------------------------------------------------
+    def test_blip2_background_only_image_and_prompt_sanitization(self) -> None:
+        from models.stabilize_utils import (
+            build_background_only_caption_image,
+            sanitize_background_prompt,
+        )
+
+        h, w = 80, 120
+        frame = np.full((h, w, 3), 0.6, dtype=np.float32)
+        frame[:, 45:75, :] = 0.05  # dark central person
+        fg_mask = np.zeros((h, w), dtype=bool)
+        fg_mask[10:75, 45:75] = True
+
+        bg_crop = build_background_only_caption_image(frame, fg_mask, pad_px=4)
+        # Central dark person strip must be completely absent from the stitched pure-background crop!
+        self.assertGreater(float(bg_crop.min()), 0.5)
+        self.assertLess(bg_crop.shape[1], w)
+
+        cleaned = sanitize_background_prompt(
+            "a young woman wearing a dark jacket walking down a gray stone paved walkway in front of glass buildings",
+            fg_prompt="person",
+        )
+        self.assertNotIn("woman", cleaned.lower())
+        self.assertNotIn("walking", cleaned.lower())
+        self.assertIn("gray stone paved walkway", cleaned.lower())
+        self.assertIn("no people", cleaned.lower())
+
+        fallback = sanitize_background_prompt("a person walking")
+        self.assertIn("clean empty background", fallback.lower())
+        self.assertNotIn("person", fallback.lower())
+
+    # ------------------------------------------------------------------
+    # 16. DiffuEraser prompt proxy & flow-only dead-zone tracker handoff
+    # ------------------------------------------------------------------
+    def test_diffueraser_prompt_proxy_and_flow_only_deadzone_tracker(self) -> None:
+        from models.diffueraser_worker import (
+            _build_chunk_thumb_tracker,
+            _install_diffueraser_prompt_proxy,
+            _install_onion_peel_prior_hook,
+            _write_mask_video_mp4,
+        )
+        from models.diffueraser_runner import _write_rgb_video_mp4
+
+        class DummyPipe:
+            vae = "mock_vae_obj"
+
+            def __call__(self, prompt="", negative_prompt=None, guidance_scale=0.0, **kwargs):
+                return {"prompt": prompt, "neg": negative_prompt, "gs": guidance_scale, "kw": kwargs}
+
+        class DummyDE:
+            def __init__(self) -> None:
+                self.pipeline = DummyPipe()
+
+        de = DummyDE()
+        proxy = _install_diffueraser_prompt_proxy(
+            de,
+            prompt="gray stone plaza, no people",
+            negative_prompt="person, white fog",
+            guidance_scale=3.5,
+        )
+        self.assertIsNotNone(proxy)
+        # Attribute passthrough works identically to underlying pipeline
+        self.assertEqual(de.pipeline.vae, "mock_vae_obj")
+        res = de.pipeline(prompt=["clean background"], guidance_scale=0.0, num_frames=24)
+        self.assertEqual(res["prompt"], ["gray stone plaza, no people"])
+        self.assertEqual(res["neg"], ["person, white fog"])
+        self.assertAlmostEqual(res["gs"], 3.5)
+        self.assertEqual(proxy.call_count, 1)
+
+        # Verify flow-only chunk tracker aligns sliding-window dead-zone masks frame-for-frame
+        t_len, h, w = 6, 48, 64
+        # Give each frame a distinct horizontal brightness ramp so 16x16 thumbnails are unique
+        vid = np.zeros((t_len, h, w, 3), dtype=np.uint8)
+        msk = np.zeros((t_len, h, w), dtype=np.uint8)
+        for t in range(t_len):
+            vid[t] = int(60 + t * 25)
+            msk[t, 12:36, 20:44] = 255
+        vid_p = self.tmp_dir / "tr_vid.mp4"
+        msk_p = self.tmp_dir / "tr_msk.mp4"
+        _write_rgb_video_mp4(vid, vid_p, fps=25)
+        _write_mask_video_mp4(msk, msk_p, fps=25)
+
+        tracker = _build_chunk_thumb_tracker(vid_p, msk_p)
+        self.assertIsNotNone(tracker)
+
+        class DummyGen(torch.nn.Module):
+            def img_propagation(self, *a, **kw):
+                return a[0], a[2]
+
+            def forward(self, imgs, flows, masks, upd_masks, l_t):
+                b, _, c, hh, ww = imgs.shape
+                return imgs[:, :l_t].reshape(b * l_t, c, hh, ww)
+
+        class DummyPP:
+            model = DummyGen()
+
+        pp = DummyPP()
+        ref = [tracker]
+        handle, stats = _install_onion_peel_prior_hook(pp, chunk_tracker_ref=ref)
+        try:
+            imgs_t = torch.from_numpy(vid.astype(np.float32) / 127.5 - 1.0).permute(0, 3, 1, 2).unsqueeze(0)
+            masks_t = torch.from_numpy((msk > 127).astype(np.float32)).view(1, t_len, 1, h, w)
+            # Only inner core [18:30, 26:38] is dead-zone; outer ring of hole was flow-filled!
+            upd_t = torch.zeros_like(masks_t)
+            upd_t[:, :, :, 18:30, 26:38] = 1.0
+            pp.model(imgs_t, None, masks_t, upd_t, t_len)
+        finally:
+            if handle is not None:
+                handle.remove()
+
+        self.assertTrue(bool((tracker["seen_counts"] > 0).all()))
+        self.assertLess(float(tracker["max_match_err"]), 0.05)
+        # Flow-filled rim pixel (14, 22) must be False in deadzone_accum; dead-zone center (24, 32) must be True!
+        self.assertFalse(bool(tracker["deadzone_accum"][2, 14, 22]))
+        self.assertTrue(bool(tracker["deadzone_accum"][2, 24, 32]))
 
 
 if __name__ == "__main__":

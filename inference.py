@@ -375,8 +375,8 @@ def get_parser():
     parser.add_argument(
         '--diffueraser_ckpt',
         type=str,
-        default='4-Step',
-        help="DiffuEraser PCM checkpoint preset (default: '4-Step', auto-falls back to '2-Step' if missing; e.g. '2-Step', '4-Step', '8-Step', 'Normal CFG 4-Step')",
+        default='Normal CFG 4-Step',
+        help="DiffuEraser PCM checkpoint preset (default: 'Normal CFG 4-Step', auto-falls back cleanly to '4-Step' -> '2-Step' if missing)",
     )
     parser.add_argument(
         '--diffueraser_max_img_size',
@@ -431,6 +431,36 @@ def get_parser():
         action='store_true',
         default=False,
         help='Disable 3x3 valid-edge onion-peel prior replacement on ProPainter optical-flow dead-zones',
+    )
+    parser.add_argument(
+        '--no_flow_only_mask',
+        action='store_true',
+        default=False,
+        help='Disable ProPainter flow-only dead-zone handoff (run DiffuEraser over the entire hole mask instead of only optical-flow dead-zones)',
+    )
+    parser.add_argument(
+        '--diffueraser_prompt',
+        type=str,
+        default=None,
+        help='Manual pure-background prompt for DiffuEraser (default: auto-generated via BLIP-2 on person-free surrounding scenery)',
+    )
+    parser.add_argument(
+        '--diffueraser_negative_prompt',
+        type=str,
+        default='person, people, human, man, woman, pedestrian, silhouette, shadow, white fog, haze, blurry, out of focus, artifacts',
+        help='Negative prompt for DiffuEraser when CFG > 1.0',
+    )
+    parser.add_argument(
+        '--diffueraser_guidance_scale',
+        type=float,
+        default=None,
+        help='Override DiffuEraser CFG guidance_scale (default: auto 3.5 for Normal CFG 4-Step, 1.5 for 4-Step smallcfg with prompt)',
+    )
+    parser.add_argument(
+        '--no_auto_bg_prompt',
+        action='store_true',
+        default=False,
+        help='Disable automatic BLIP-2 pure-background prompt generation for DiffuEraser',
     )
     parser.add_argument(
         '--multiframe_bg_fill',
