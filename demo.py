@@ -29,6 +29,7 @@ from models.stabilize_utils import (
     downsample_masked_video_and_mask,
     estimate_smoothed_foreground_depths,
     filter_foreground_instances,
+    inpaint_background_depth_under_masks,
     load_aligned_frames,
     load_foreground_masks,
     load_stabilized_pose_data,
@@ -782,8 +783,19 @@ class TrajCrafter:
         )
         fg_matte_radius = max(1, int(getattr(opts, "fg_matte_radius", 2)))
         fg_occl_depth_margin = max(0.0, float(getattr(opts, "fg_occl_depth_margin", 0.25)))
-        fg_min_area_ratio = max(0.0, float(getattr(opts, "fg_min_area_ratio", 0.005)))
-        fg_max_local_depth_ratio = max(0.0, float(getattr(opts, "fg_max_local_depth_ratio", 0.80)))
+        fg_min_area_ratio = max(0.0, float(getattr(opts, "fg_min_area_ratio", 0.0)))
+        fg_max_local_depth_ratio = max(0.0, float(getattr(opts, "fg_max_local_depth_ratio", 0.0)))
+        matanyone_min_area_ratio = max(0.0, float(getattr(opts, "matanyone_min_area_ratio", 0.005)))
+        no_prewarp_fg_erase = bool(getattr(opts, "no_prewarp_fg_erase", False))
+        border_inpaint_backend = str(getattr(opts, "border_inpaint_backend", "same")).lower()
+        if border_inpaint_backend not in {"same", "diffueraser", "propainter"}:
+            raise ValueError(
+                f"Unsupported --border_inpaint_backend: {border_inpaint_backend!r}. "
+                "Use 'same', 'diffueraser', or 'propainter'."
+            )
+        diffueraser_border_mask_dilation = max(
+            0, int(getattr(opts, "diffueraser_border_mask_dilation", 4))
+        )
         matanyone_root_opt = getattr(opts, "matanyone_root", None)
         no_matanyone = bool(getattr(opts, "no_matanyone", False))
         resolved_matanyone_root = (
@@ -1047,18 +1059,22 @@ class TrajCrafter:
             )
             del raw_disp
 
-        # 4b. Filter foreground instances (drop distant background passersby & glass reflections)
+        # 4b. Filter foreground instances (default min_area=0, max_depth_ratio=0 keeps ALL
+        #     SAM2-segmented people so every person is cleanly erased & composited back)
         #     and estimate temporally-smoothed per-instance anchor depths (6dof layered mode).
         fg_inst_depths: dict[int, np.ndarray] | None = None
         fg_depth_stats: dict = {}
         fg_filter_stats: dict = {}
         if use_fg_decouple and fg_mask_n1hw is not None:
+            fg_min_vis_frames = (
+                1 if (fg_min_area_ratio <= 0.0 and fg_max_local_depth_ratio <= 0.0) else 8
+            )
             fg_mask_n1hw, fg_inst_nhw, fg_filter_stats = filter_foreground_instances(
                 fg_mask_n1hw,
                 instance_ids_nhw=fg_inst_nhw,
                 depths_n1hw=depths_cpu,
                 min_area_ratio=fg_min_area_ratio,
-                min_visible_frames=8,
+                min_visible_frames=fg_min_vis_frames,
                 max_local_depth_ratio=fg_max_local_depth_ratio,
             )
             print(
@@ -1090,12 +1106,79 @@ class TrajCrafter:
             else:
                 fg_depth_stats = {"mode": "rotation_only_planar"}
 
-        # 5. Stabilized warping at HD warp resolution
-        #    - rotation_only: exact depth-free Homography Bicubic Backward Warping (0% interior holes)
-        #    - 6dof: edge-aware depth upsampling + flying-pixel filtering + backward bicubic refinement
-        #    - When fg_decouple=True, dilated dynamic foreground + foot shadow pixels are excluded
-        #      BEFORE warping so only pure static background is warped & inpainted once.
-        #    Stores compact uint8 RGB + float16 mask/depth on CPU to keep host RAM low even at 1080p.
+        do_blend = not getattr(opts, "no_blend", False)
+        do_color_match = not getattr(opts, "no_color_match", False)
+        keep_intermediate = bool(
+            getattr(opts, "keep_intermediate", False)
+            or getattr(opts, "keep_chunks", False)
+        )
+        use_prewarp_fg_erase = (
+            use_fg_decouple
+            and (fg_mask_n1hw is not None)
+            and (not no_prewarp_fg_erase)
+            and (not opts.render_only)
+            and (inpaint_backend in {"diffueraser", "propainter"})
+        )
+
+        de_pre_dilate = int(getattr(opts, "diffueraser_pre_dilate", 0))
+        de_iter_dilate = max(0, int(getattr(opts, "diffueraser_mask_dilation", 8)))
+        de_internal_blend = not bool(getattr(opts, "diffueraser_no_blend", False))
+        de_onion_peel = bool(getattr(opts, "onion_peel_prior", False)) and (
+            not bool(getattr(opts, "no_onion_peel_prior", False))
+        )
+        de_flow_only = bool(getattr(opts, "flow_only_mask", False)) and (
+            not bool(getattr(opts, "no_flow_only_mask", False))
+        )
+        de_weights_opt = getattr(opts, "diffueraser_weights_dir", None)
+        pp_fallback_opt = getattr(opts, "propainter_root", None)
+
+        def _make_diffueraser_cfg(mask_dil_iter: int, prefill_holes: bool) -> DiffuEraserRunConfig:
+            return DiffuEraserRunConfig(
+                diffueraser_root=Path(opts.diffueraser_root),
+                python_exe=getattr(opts, "diffueraser_python", None),
+                weights_dir=Path(de_weights_opt) if de_weights_opt else None,
+                propainter_weights_fallback=Path(pp_fallback_opt) if pp_fallback_opt else None,
+                ckpt=str(getattr(opts, "diffueraser_ckpt", "2-Step")),
+                max_img_size=int(getattr(opts, "diffueraser_max_img_size", 960)),
+                mask_dilate=de_pre_dilate,
+                diffueraser_mask_dilation=max(0, int(mask_dil_iter)),
+                fg_depth_gap=fg_depth_gap,
+                subvideo_length=int(getattr(opts, "diffueraser_subvideo_length", 50)),
+                neighbor_length=int(getattr(opts, "diffueraser_neighbor_length", 10)),
+                ref_stride=int(getattr(opts, "diffueraser_ref_stride", 10)),
+                chunk_core_frames=int(getattr(opts, "diffueraser_chunk_core", 150)),
+                chunk_context_frames=int(getattr(opts, "diffueraser_chunk_context", 16)),
+                fps=out_fps,
+                seed=int(getattr(opts, "seed", 43)),
+                blended=de_internal_blend,
+                prefill_holes=bool(prefill_holes),
+                onion_peel_prior=de_onion_peel,
+                flow_only_prior_mask=de_flow_only,
+                prompt=diffueraser_prompt,
+                negative_prompt=(diffueraser_neg_prompt if diffueraser_prompt else None),
+                guidance_scale=getattr(opts, "diffueraser_guidance_scale", None),
+                keep_attempts=keep_intermediate,
+            )
+
+        def _make_propainter_cfg(pp_dil: int) -> ProPainterRunConfig:
+            return ProPainterRunConfig(
+                propainter_root=Path(opts.propainter_root),
+                scale=float(opts.propainter_scale),
+                max_inpaint_res=max(proc_w, proc_h),
+                mask_dilate=max(0, int(pp_dil)),
+                fg_depth_gap=fg_depth_gap,
+                subvideo_length=int(opts.propainter_subvideo_length),
+                neighbor_length=int(opts.propainter_neighbor_length),
+                ref_stride=int(opts.propainter_ref_stride),
+                chunk_core_frames=int(opts.propainter_chunk_core),
+                chunk_context_frames=int(opts.propainter_chunk_context),
+                fps=out_fps,
+                fp16=not bool(getattr(opts, "propainter_fp32", False)),
+                keep_attempts=keep_intermediate,
+            )
+
+        # 4c. Load HD undistorted source frames once up front (reused by Stage 1 pre-warp erasure,
+        #     Stage 2 background warping, and Stage 3 rigid foreground compositing).
         pose_s_cpu = pose_data.pose_s[start:end].float()
         pose_t_cpu = pose_data.pose_t[start:end].float()
         K_warp_cpu = torch.from_numpy(
@@ -1111,6 +1194,144 @@ class TrajCrafter:
             gc.collect()
 
         frames_u8 = torch.empty((n_frames, 3, warp_h, warp_w), dtype=torch.uint8)
+        for i in range(n_frames):
+            if need_hd_reload:
+                im_path = pose_data.image_dir / names[i]
+                with Image.open(im_path) as im:
+                    im_rgb = im.convert("RGB")
+                    if im_rgb.size != (warp_w, warp_h):
+                        im_rgb = im_rgb.resize((warp_w, warp_h), Image.Resampling.LANCZOS)
+                    arr_u8 = np.asarray(im_rgb, dtype=np.uint8)
+                frames_u8[i] = torch.from_numpy(arr_u8.copy()).permute(2, 0, 1)
+            else:
+                assert frames_np is not None
+                arr_f = frames_np[i]
+                frames_u8[i] = torch.from_numpy(
+                    np.clip(arr_f * 255.0 + 0.5, 0.0, 255.0).astype(np.uint8)
+                ).permute(2, 0, 1)
+        if frames_np is not None:
+            del frames_np
+            frames_np = None
+            gc.collect()
+
+        # 4d. Option B (Pre-Warp Official Full-People Erasure):
+        #     Run official DiffuEraser / ProPainter directly on the unwarped raw source frames
+        #     with ALL kept SAM2 foreground masks (zero warp black borders, zero flying-pixel
+        #     specks, zero prefill distortion -> bit-exact official DiffuEraser visual quality!).
+        #     Then smoothly replace erased foreground depth bumps with harmonic background depth
+        #     so Stage 2 warps a pure, spotless people-free static background.
+        warp_src_u8 = frames_u8
+        fg_erase_meta: dict | None = None
+        if use_prewarp_fg_erase and fg_mask_n1hw is not None:
+            print(
+                f"==> [Stabilize] Stage 1/3 (Pre-warp full-people erasure): running {inpaint_backend} "
+                f"directly on unwarped {warp_w}x{warp_h} frames with all "
+                f"{len(fg_filter_stats.get('kept_ids', []))} SAM2 instance(s)..."
+            )
+            if fg_bg_dilate_px > 0 or fg_shadow_px > 0:
+                src_fg_erase_n1hw, _ = build_bg_exclusion_and_shadow_masks(
+                    fg_mask_n1hw,
+                    bg_dilate_px=fg_bg_dilate_px,
+                    shadow_extend_px=fg_shadow_px,
+                )
+            else:
+                src_fg_erase_n1hw = fg_mask_n1hw.bool()
+
+            src_hi = frames_u8.permute(1, 0, 2, 3).contiguous()
+            src_bg_valid_hi = (~src_fg_erase_n1hw).permute(1, 0, 2, 3).to(torch.float16).contiguous()
+            fg_erase_work_dir = Path(opts.save_dir) / f"_{inpaint_backend}_fg_erase_tmp"
+
+            if inpaint_backend == "diffueraser":
+                de_erase_cfg = _make_diffueraser_cfg(
+                    mask_dil_iter=de_iter_dilate,
+                    prefill_holes=False,
+                )
+                src_erased, fg_erase_meta = run_diffueraser_inpainting(
+                    src_hi,
+                    src_bg_valid_hi,
+                    work_dir=fg_erase_work_dir,
+                    cfg=de_erase_cfg,
+                    warped_depth_highres=None,
+                )
+                (Path(opts.save_dir) / "diffueraser_fg_erase_meta.json").write_text(
+                    json.dumps(fg_erase_meta, indent=2, ensure_ascii=False), encoding="utf-8"
+                )
+                de_scale_to_hi = float(max(warp_w, warp_h)) / float(
+                    max(1, int(fg_erase_meta.get("max_img_size", 960)))
+                )
+                erase_dilate_px = max(
+                    int(getattr(opts, "blend_dilate_px", 1)),
+                    int(round(de_iter_dilate * max(1.0, de_scale_to_hi))),
+                )
+                erase_feather_px = 0 if do_poisson_blend else max(int(getattr(opts, "blend_feather_px", 3)), 10)
+            else:
+                pp_erase_cfg = _make_propainter_cfg(min(int(opts.propainter_mask_dilate), 1))
+                src_erased, fg_erase_meta = run_propainter_inpainting(
+                    src_hi,
+                    src_bg_valid_hi,
+                    work_dir=fg_erase_work_dir,
+                    cfg=pp_erase_cfg,
+                    warped_depth_highres=None,
+                )
+                (Path(opts.save_dir) / "propainter_fg_erase_meta.json").write_text(
+                    json.dumps(fg_erase_meta, indent=2, ensure_ascii=False), encoding="utf-8"
+                )
+                erase_dilate_px = 0
+                erase_feather_px = 0 if do_poisson_blend else min(int(getattr(opts, "blend_feather_px", 3)), 2)
+
+            if do_blend:
+                src_bg_clean_hi = blend_warped_with_inpaint(
+                    src_hi,
+                    src_bg_valid_hi,
+                    src_erased,
+                    warped_depth_highres=None,
+                    dilate_px=erase_dilate_px,
+                    feather_px=erase_feather_px,
+                    fg_depth_gap=fg_depth_gap,
+                    match_color=False,
+                    seamless_poisson=bool(do_poisson_blend),
+                    device=opts.device,
+                    out_dtype=torch.uint8,
+                )
+            else:
+                src_erased_up = src_erased
+                if src_erased_up.shape[-2:] != (warp_h, warp_w):
+                    src_erased_up = F.interpolate(
+                        src_erased_up.permute(1, 0, 2, 3),
+                        size=(warp_h, warp_w),
+                        mode="bicubic",
+                        align_corners=False,
+                    ).clamp(0.0, 1.0).permute(1, 0, 2, 3)
+                src_bg_clean_hi = (src_erased_up.clamp(0.0, 1.0) * 255.0 + 0.5).to(torch.uint8)
+
+            src_bg_clean_path = os.path.join(opts.save_dir, "src_bg_clean.mp4")
+            save_video(src_bg_clean_hi.permute(1, 2, 3, 0), src_bg_clean_path, fps=out_fps)
+            print(f"==> [Stabilize] Saved pre-warp clean people-free video -> {src_bg_clean_path}")
+
+            warp_src_u8 = src_bg_clean_hi.permute(1, 0, 2, 3).contiguous()
+            del src_hi, src_bg_valid_hi, src_erased, src_bg_clean_hi, src_fg_erase_n1hw
+            if not keep_intermediate and fg_erase_work_dir.is_dir():
+                shutil.rmtree(fg_erase_work_dir, ignore_errors=True)
+            gc.collect()
+            torch.cuda.empty_cache()
+
+            if depths_cpu is not None:
+                print(
+                    "==> [Stabilize] Inpainting harmonic static background depth under erased subjects..."
+                )
+                depths_cpu = inpaint_background_depth_under_masks(
+                    depths_cpu,
+                    fg_mask_n1hw,
+                    dilate_px=2,
+                    device=opts.device,
+                )
+
+        # 5. Stabilized warping at HD warp resolution
+        #    - rotation_only: exact depth-free Homography Bicubic Backward Warping (0% interior holes)
+        #    - 6dof: edge-aware depth upsampling + backward bicubic refinement
+        #    - When use_prewarp_fg_erase=True (default): warps spotless people-free `src_bg_clean`
+        #      with zero interior person holes and zero flying-pixel specks -> only clean outer warp borders!
+        #    - When use_prewarp_fg_erase=False & fg_decouple=True: excludes FG pixels before warping.
         cond_u8 = torch.empty((n_frames, 3, warp_h, warp_w), dtype=torch.uint8)
         mask_f16 = torch.empty((n_frames, 1, warp_h, warp_w), dtype=torch.float16)
         wdepth_f16: torch.Tensor | None = (
@@ -1130,22 +1351,7 @@ class TrajCrafter:
         )
 
         for i in tqdm(range(n_frames), desc=warp_desc):
-            if need_hd_reload:
-                im_path = pose_data.image_dir / names[i]
-                with Image.open(im_path) as im:
-                    im_rgb = im.convert("RGB")
-                    if im_rgb.size != (warp_w, warp_h):
-                        im_rgb = im_rgb.resize((warp_w, warp_h), Image.Resampling.LANCZOS)
-                    arr_u8 = np.asarray(im_rgb, dtype=np.uint8)
-                src_chw_u8 = torch.from_numpy(arr_u8.copy()).permute(2, 0, 1)
-                frames_u8[i] = src_chw_u8
-            else:
-                assert frames_np is not None
-                arr_f = frames_np[i]
-                src_chw_u8 = torch.from_numpy(
-                    np.clip(arr_f * 255.0 + 0.5, 0.0, 255.0).astype(np.uint8)
-                ).permute(2, 0, 1)
-                frames_u8[i] = src_chw_u8
+            src_chw_u8 = warp_src_u8[i]
 
             ps_i = pose_s_cpu[i : i + 1].to(opts.device)
             pt_i = pose_t_cpu[i : i + 1].to(opts.device)
@@ -1156,7 +1362,7 @@ class TrajCrafter:
                 w_frame_01, w_mask = warp_frame_homography_bicubic(
                     f_01, ps_i, pt_i, k_i, value_range=(0.0, 1.0)
                 )
-                if use_fg_decouple and fg_mask_n1hw is not None:
+                if use_fg_decouple and (not use_prewarp_fg_erase) and fg_mask_n1hw is not None:
                     bg_excl_i, _ = build_bg_exclusion_and_shadow_masks(
                         fg_mask_n1hw[i : i + 1].to(opts.device),
                         bg_dilate_px=fg_bg_dilate_px,
@@ -1179,37 +1385,30 @@ class TrajCrafter:
                 mask_f16[i] = w_mask[0].detach().cpu().to(torch.float16)
             else:
                 assert depths_cpu is not None and wdepth_f16 is not None
-                if need_hd_reload:
-                    f_i = src_chw_u8.unsqueeze(0).to(opts.device, dtype=torch.float32) / 127.5 - 1.0
+                f_i = src_chw_u8.unsqueeze(0).to(opts.device, dtype=torch.float32) / 127.5 - 1.0
+                if (warp_h, warp_w) != (int(depths_cpu.shape[-2]), int(depths_cpu.shape[-1])):
                     d_i = upsample_depth_edge_aware(
                         depths_cpu[i : i + 1].to(opts.device, dtype=torch.float32),
                         (warp_h, warp_w),
                     )
                 else:
-                    assert frames_np is not None
-                    f_i = (
-                        torch.from_numpy(frames_np[i])
-                        .permute(2, 0, 1)
-                        .unsqueeze(0)
-                        .to(opts.device)
-                        * 2.0
-                        - 1.0
-                    )
-                    d_i = depths_cpu[i : i + 1].to(opts.device)
+                    d_i = depths_cpu[i : i + 1].to(opts.device, dtype=torch.float32)
 
-                # When close dynamic foreground is decoupled, raise background flying-pixel
-                # threshold sharply so distant lampposts, steps & pedestrians aren't carved into cracks.
-                eff_flying_thresh = (
-                    max(flying_thresh, 0.35)
-                    if (use_fg_decouple and flying_thresh > 0.0)
-                    else flying_thresh
-                )
+                # Disable interior flying-pixel carving under prewarp_fg_erase or DiffuEraser
+                # FG decoupling so DiffuEraser dilation never expands 1px static cracks into blotches.
+                if use_prewarp_fg_erase or (use_fg_decouple and inpaint_backend == "diffueraser"):
+                    eff_flying_thresh = 0.0
+                elif use_fg_decouple and flying_thresh > 0.0:
+                    eff_flying_thresh = max(flying_thresh, 0.35)
+                else:
+                    eff_flying_thresh = flying_thresh
+
                 keep_src: torch.Tensor | None = None
                 if eff_flying_thresh > 0.0:
                     fly = compute_flying_pixel_mask(d_i, rel_grad_thresh=eff_flying_thresh)
                     flying_removed_px += int(fly.sum().item())
                     keep_src = ~fly
-                if use_fg_decouple and fg_mask_n1hw is not None:
+                if use_fg_decouple and (not use_prewarp_fg_erase) and fg_mask_n1hw is not None:
                     bg_excl_i, _ = build_bg_exclusion_and_shadow_masks(
                         fg_mask_n1hw[i : i + 1].to(opts.device),
                         bg_dilate_px=fg_bg_dilate_px,
@@ -1240,21 +1439,21 @@ class TrajCrafter:
                 assert w_depth is not None
                 wdepth_f16[i] = w_depth[0].detach().cpu().to(torch.float16)
 
-        # 5a. Multi-frame 3D temporal static background backfill:
-        #     Project real HD static background pixels from distant clear frames into
-        #     disoccluded foreground & border holes before running DiffuEraser / ProPainter.
+        # 5a. Multi-frame 3D temporal static background backfill (opt-in)
         if do_multiframe_bg_fill:
             print("==> [Stabilize] Running multi-frame 3D static background backfill...")
             cond_u8, mask_f16, wdepth_f16, mf_stats = aggregate_multiframe_static_background(
                 cond_u8,
                 mask_f16,
                 wdepth_f16,
-                src_frames_u8=frames_u8,
+                src_frames_u8=warp_src_u8,
                 depths_cpu=depths_cpu,
                 pose_s_n44=pose_s_cpu,
                 pose_t_n44=pose_t_cpu,
                 K_n33=K_warp_cpu,
-                fg_mask_n1hw=(fg_mask_n1hw if use_fg_decouple else None),
+                fg_mask_n1hw=(
+                    None if use_prewarp_fg_erase else (fg_mask_n1hw if use_fg_decouple else None)
+                ),
                 warper=(self.funwarp if not is_rot_only else None),
                 device=opts.device,
             )
@@ -1269,12 +1468,12 @@ class TrajCrafter:
                 json.dumps(mf_stats, indent=2), encoding="utf-8"
             )
 
+        if warp_src_u8 is not frames_u8:
+            del warp_src_u8
         if depths_cpu is not None:
             del depths_cpu
         if not use_fg_decouple:
             del pose_s_cpu, pose_t_cpu, K_warp_cpu
-        if frames_np is not None:
-            del frames_np
         gc.collect()
         torch.cuda.empty_cache()
 
@@ -1282,9 +1481,18 @@ class TrajCrafter:
             "stab_type": opts.stab_type,
             "warp_method": "homography_bicubic" if is_rot_only else "6dof_forward_warp",
             "warp_resolution": [warp_w, warp_h],
+            "prewarp_fg_erase": bool(use_prewarp_fg_erase),
             "bicubic_refine": bool(True if is_rot_only else do_bicubic_refine),
             "edge_aware_depth_upsample": bool(not is_rot_only and (warp_w, warp_h) != (proc_w, proc_h)),
-            "flying_pixel_thresh": 0.0 if is_rot_only else flying_thresh,
+            "flying_pixel_thresh": (
+                0.0
+                if (
+                    is_rot_only
+                    or use_prewarp_fg_erase
+                    or (use_fg_decouple and inpaint_backend == "diffueraser")
+                )
+                else flying_thresh
+            ),
             "flying_pixels_filtered_ratio": (
                 0.0
                 if is_rot_only
@@ -1341,13 +1549,6 @@ class TrajCrafter:
                 json.dumps(crop_stats, indent=2), encoding="utf-8"
             )
 
-        do_blend = not getattr(opts, "no_blend", False)
-        do_color_match = not getattr(opts, "no_color_match", False)
-        keep_intermediate = bool(
-            getattr(opts, "keep_intermediate", False)
-            or getattr(opts, "keep_chunks", False)
-        )
-
         # ==================== DiffuEraser / ProPainter Inpainting Backend ====================
         if inpaint_backend in {"diffueraser", "propainter"}:
             save_video(
@@ -1391,89 +1592,103 @@ class TrajCrafter:
             gc.collect()
             torch.cuda.empty_cache()
 
-            if inpaint_backend == "diffueraser":
-                de_pre_dilate = int(getattr(opts, "diffueraser_pre_dilate", 0))
-                de_iter_dilate = max(0, int(getattr(opts, "diffueraser_mask_dilation", 8)))
-                de_internal_blend = not bool(getattr(opts, "diffueraser_no_blend", False))
-                de_onion_peel = bool(getattr(opts, "onion_peel_prior", False)) and (
-                    not bool(getattr(opts, "no_onion_peel_prior", False))
-                )
-                de_flow_only = bool(getattr(opts, "flow_only_mask", False)) and (
-                    not bool(getattr(opts, "no_flow_only_mask", False))
-                )
+            eff_stage2_backend = (
+                inpaint_backend
+                if (not use_prewarp_fg_erase or border_inpaint_backend == "same")
+                else border_inpaint_backend
+            )
+            has_stage2_holes = bool((mask_hi < 0.5).any())
+            inpaint_work_dir: Path | None = None
 
-                inpaint_work_dir = Path(opts.save_dir) / "_diffueraser_tmp"
-                de_weights_opt = getattr(opts, "diffueraser_weights_dir", None)
-                pp_fallback_opt = getattr(opts, "propainter_root", None)
-                de_cfg = DiffuEraserRunConfig(
-                    diffueraser_root=Path(opts.diffueraser_root),
-                    python_exe=getattr(opts, "diffueraser_python", None),
-                    weights_dir=Path(de_weights_opt) if de_weights_opt else None,
-                    propainter_weights_fallback=Path(pp_fallback_opt) if pp_fallback_opt else None,
-                    ckpt=str(getattr(opts, "diffueraser_ckpt", "2-Step")),
-                    max_img_size=int(getattr(opts, "diffueraser_max_img_size", 960)),
-                    mask_dilate=de_pre_dilate,
-                    diffueraser_mask_dilation=de_iter_dilate,
-                    fg_depth_gap=fg_depth_gap,
-                    subvideo_length=int(getattr(opts, "diffueraser_subvideo_length", 50)),
-                    neighbor_length=int(getattr(opts, "diffueraser_neighbor_length", 10)),
-                    ref_stride=int(getattr(opts, "diffueraser_ref_stride", 10)),
-                    chunk_core_frames=int(getattr(opts, "diffueraser_chunk_core", 150)),
-                    chunk_context_frames=int(getattr(opts, "diffueraser_chunk_context", 16)),
-                    fps=out_fps,
-                    seed=int(getattr(opts, "seed", 43)),
-                    blended=de_internal_blend,
-                    onion_peel_prior=de_onion_peel,
-                    flow_only_prior_mask=de_flow_only,
-                    prompt=diffueraser_prompt,
-                    negative_prompt=(diffueraser_neg_prompt if diffueraser_prompt else None),
-                    guidance_scale=getattr(opts, "diffueraser_guidance_scale", None),
-                    keep_attempts=keep_intermediate,
+            if not has_stage2_holes:
+                print(
+                    "==> [Stabilize] Stage 2/3: 0.00% warp border holes remaining; "
+                    "skipping post-warp border inpainting completely!"
+                )
+                pp_inpainted = cond_hi.float() / 255.0
+                inpaint_meta: dict = {
+                    "backend": eff_stage2_backend,
+                    "stage": "border_only" if use_prewarp_fg_erase else "full",
+                    "prewarp_fg_erase": bool(use_prewarp_fg_erase),
+                    "skipped_zero_holes": True,
+                    "raw_hole_ratio": 0.0,
+                    "crop_stats": crop_stats,
+                }
+                if fg_erase_meta is not None:
+                    inpaint_meta["fg_erase_meta"] = fg_erase_meta
+                meta_name = (
+                    "diffueraser_meta.json"
+                    if inpaint_backend == "diffueraser"
+                    else "propainter_meta.json"
+                )
+                (Path(opts.save_dir) / meta_name).write_text(
+                    json.dumps(inpaint_meta, indent=2, ensure_ascii=False), encoding="utf-8"
+                )
+            elif eff_stage2_backend == "diffueraser":
+                stage2_dilate = (
+                    diffueraser_border_mask_dilation if use_prewarp_fg_erase else de_iter_dilate
+                )
+                if use_prewarp_fg_erase:
+                    print(
+                        f"==> [Stabilize] Stage 2/3 (Outer-border-only fill): running DiffuEraser "
+                        f"on warped people-free background (hole={hole_pct:.2f}%, dilate={stage2_dilate})..."
+                    )
+                inpaint_work_dir = Path(opts.save_dir) / (
+                    "_diffueraser_border_tmp" if use_prewarp_fg_erase else "_diffueraser_tmp"
+                )
+                de_cfg = _make_diffueraser_cfg(
+                    mask_dil_iter=stage2_dilate,
+                    prefill_holes=True,
                 )
                 pp_inpainted, inpaint_meta = run_diffueraser_inpainting(
                     cond_hi,
                     mask_hi,
                     work_dir=inpaint_work_dir,
                     cfg=de_cfg,
-                    warped_depth_highres=wdepth_hi,
+                    warped_depth_highres=(None if use_prewarp_fg_erase else wdepth_hi),
                 )
+                inpaint_meta["stage"] = "border_only" if use_prewarp_fg_erase else "full"
+                inpaint_meta["prewarp_fg_erase"] = bool(use_prewarp_fg_erase)
+                inpaint_meta["border_inpaint_backend"] = eff_stage2_backend
+                if fg_erase_meta is not None:
+                    inpaint_meta["fg_erase_meta"] = fg_erase_meta
                 inpaint_meta["crop_stats"] = crop_stats
                 (Path(opts.save_dir) / "diffueraser_meta.json").write_text(
                     json.dumps(inpaint_meta, indent=2, ensure_ascii=False), encoding="utf-8"
                 )
             else:
                 pp_mask_dilate = int(opts.propainter_mask_dilate)
-                if use_fg_decouple:
-                    # Foreground cutout is already pre-dilated by fg_bg_dilate_px; keep ProPainter
-                    # dilation tight (<=1px) so sharp static background tiles around the subject stay intact.
+                if use_fg_decouple and not use_prewarp_fg_erase:
                     pp_mask_dilate = min(pp_mask_dilate, 1)
-
-                inpaint_work_dir = Path(opts.save_dir) / "_propainter_tmp"
-                pp_cfg = ProPainterRunConfig(
-                    propainter_root=Path(opts.propainter_root),
-                    scale=float(opts.propainter_scale),
-                    max_inpaint_res=max(proc_w, proc_h),
-                    mask_dilate=pp_mask_dilate,
-                    fg_depth_gap=fg_depth_gap,
-                    subvideo_length=int(opts.propainter_subvideo_length),
-                    neighbor_length=int(opts.propainter_neighbor_length),
-                    ref_stride=int(opts.propainter_ref_stride),
-                    chunk_core_frames=int(opts.propainter_chunk_core),
-                    chunk_context_frames=int(opts.propainter_chunk_context),
-                    fps=out_fps,
-                    fp16=not bool(getattr(opts, "propainter_fp32", False)),
-                    keep_attempts=keep_intermediate,
+                if use_prewarp_fg_erase:
+                    print(
+                        f"==> [Stabilize] Stage 2/3 (Outer-border-only fill): running ProPainter "
+                        f"on warped people-free background (hole={hole_pct:.2f}%, dilate={pp_mask_dilate})..."
+                    )
+                inpaint_work_dir = Path(opts.save_dir) / (
+                    "_propainter_border_tmp" if use_prewarp_fg_erase else "_propainter_tmp"
                 )
+                pp_cfg = _make_propainter_cfg(pp_mask_dilate)
 
                 pp_inpainted, inpaint_meta = run_propainter_inpainting(
                     cond_hi,
                     mask_hi,
                     work_dir=inpaint_work_dir,
                     cfg=pp_cfg,
-                    warped_depth_highres=wdepth_hi,
+                    warped_depth_highres=(None if use_prewarp_fg_erase else wdepth_hi),
                 )
+                inpaint_meta["stage"] = "border_only" if use_prewarp_fg_erase else "full"
+                inpaint_meta["prewarp_fg_erase"] = bool(use_prewarp_fg_erase)
+                inpaint_meta["border_inpaint_backend"] = eff_stage2_backend
+                if fg_erase_meta is not None:
+                    inpaint_meta["fg_erase_meta"] = fg_erase_meta
                 inpaint_meta["crop_stats"] = crop_stats
-                (Path(opts.save_dir) / "propainter_meta.json").write_text(
+                meta_name = (
+                    "diffueraser_meta.json"
+                    if inpaint_backend == "diffueraser"
+                    else "propainter_meta.json"
+                )
+                (Path(opts.save_dir) / meta_name).write_text(
                     json.dumps(inpaint_meta, indent=2, ensure_ascii=False), encoding="utf-8"
                 )
 
@@ -1485,26 +1700,31 @@ class TrajCrafter:
                 if mux_source_audio(gen_path, opts.source_video, audio_out):
                     print(f"==> [Stabilize] Muxed original audio -> {audio_out}")
 
-            # High-res paste-back: for DiffuEraser, mirror official DiffuEraser's dilated +
-            # soft-feathered boundary transition so the dilated rim & foot shadows are cleanly
-            # covered while keeping native 720p/1080p sharpness across the rest of the frame.
-            if do_blend:
+            # High-res paste-back: keep native HD sharpness across valid warped regions
+            # while smoothly feathering outer borders (or post-warp holes in legacy Option A).
+            if do_blend and has_stage2_holes:
                 dilate_px = int(getattr(opts, "blend_dilate_px", 1))
                 feather_px = int(getattr(opts, "blend_feather_px", 3))
                 use_poisson = bool(do_poisson_blend)
-                blend_depth_ref = wdepth_hi
-                if inpaint_backend == "diffueraser":
-                    de_dil_eff = max(0, int(getattr(opts, "diffueraser_mask_dilation", 8)))
+                blend_depth_ref = None if use_prewarp_fg_erase else wdepth_hi
+                if eff_stage2_backend == "diffueraser":
+                    de_dil_eff = (
+                        diffueraser_border_mask_dilation
+                        if use_prewarp_fg_erase
+                        else max(0, int(getattr(opts, "diffueraser_mask_dilation", 8)))
+                    )
                     de_scale_to_hi = float(max(warp_w, warp_h)) / float(
                         max(1, int(inpaint_meta.get("max_img_size", 960)))
                     )
                     dilate_px = max(dilate_px, int(round(de_dil_eff * max(1.0, de_scale_to_hi))))
-                    feather_px = 0 if use_poisson else max(feather_px, 10)
+                    feather_px = (
+                        0
+                        if use_poisson
+                        else max(feather_px, 8 if use_prewarp_fg_erase else 10)
+                    )
                     if use_fg_decouple:
-                        # Dynamic subject is already removed from static BG; do not depth-block
-                        # the dilated rim/foot-shadow zone during official-aligned paste-back.
                         blend_depth_ref = None
-                elif use_fg_decouple:
+                elif use_fg_decouple and not use_prewarp_fg_erase:
                     dilate_px = 0
                     feather_px = 0 if use_poisson else min(feather_px, 2)
                 print(
@@ -1525,6 +1745,8 @@ class TrajCrafter:
                     device=opts.device,
                     out_dtype=torch.uint8,
                 )
+            elif not has_stage2_holes:
+                blended_hi = cond_hi.clone()
             else:
                 blended_hi = (pp_inpainted.clamp(0.0, 1.0) * 255.0 + 0.5).to(torch.uint8)
                 if blended_hi.shape[-2:] != (warp_h, warp_w):
@@ -1554,6 +1776,7 @@ class TrajCrafter:
                             else None
                         ),
                         max_size=int(getattr(opts, "matanyone_max_size", 1080)),
+                        min_area_ratio=matanyone_min_area_ratio,
                         keep_tmp=keep_intermediate,
                     )
                     try:
@@ -1573,9 +1796,10 @@ class TrajCrafter:
                         inst_alphas = None
 
                 print(
-                    f"==> [Stabilize] Saved pure static background video -> {bg_clean_path}; "
-                    f"compositing rigidly-stabilized foreground layer "
-                    f"(matting={'matanyone' if inst_alphas else 'guided_filter_tight'})..."
+                    f"==> [Stabilize] Stage 3/3: Saved pure static background video -> {bg_clean_path}; "
+                    f"compositing all {len(fg_filter_stats.get('kept_ids', []))} rigidly-stabilized "
+                    f"foreground instance(s) "
+                    f"(matanyone_instances={len(inst_alphas) if inst_alphas else 0})..."
                 )
                 blended_hi, fg_comp_stats, fg_only_u8 = warp_and_composite_foreground_layer(
                     bg_clean_hi=blended_hi,
@@ -1603,6 +1827,8 @@ class TrajCrafter:
                 del fg_only_u8
                 print(f"==> [Stabilize] Saved foreground-only video -> {fg_only_path}")
                 fg_report = {
+                    "prewarp_fg_erase": bool(use_prewarp_fg_erase),
+                    "border_inpaint_backend": eff_stage2_backend,
                     "fg_mask_dir": str(resolved_fg_mask_dir),
                     "fg_instance_dir": (
                         str(resolved_fg_inst_dir) if resolved_fg_inst_dir is not None else None
@@ -1646,9 +1872,9 @@ class TrajCrafter:
                 del pose_s_cpu, pose_t_cpu, K_warp_cpu, fg_mask_n1hw
                 fg_inst_nhw = None
 
-            if not keep_intermediate and inpaint_work_dir.is_dir():
+            if not keep_intermediate and inpaint_work_dir is not None and inpaint_work_dir.is_dir():
                 shutil.rmtree(inpaint_work_dir, ignore_errors=True)
-                print(f"==> [Stabilize] Cleaned temporary {inpaint_backend} workspace: {inpaint_work_dir}")
+                print(f"==> [Stabilize] Cleaned temporary {eff_stage2_backend} workspace: {inpaint_work_dir}")
 
             print(
                 f"==> [Stabilize] {inpaint_backend} completed! HD blended video: {blended_path}"

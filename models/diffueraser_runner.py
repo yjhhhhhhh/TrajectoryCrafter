@@ -61,6 +61,7 @@ class DiffuEraserRunConfig:
     fps: float = 30.0
     seed: int = 42
     blended: bool = True
+    prefill_holes: bool = True
     onion_peel_prior: bool = False
     flow_only_prior_mask: bool = False
     prompt: str | None = None
@@ -482,7 +483,9 @@ def run_diffueraser_inpainting(
         base_w = round_multiple_of_8(w_hi)
         base_h = round_multiple_of_8(h_hi)
 
-    # Downsample mask & depth conservatively to (base_h, base_w)
+    # Downsample mask & depth to (base_h, base_w).
+    # When `prefill_holes=False` (pre-warp raw video person erasure), mirror official
+    # `diffueraser.py::read_mask` nearest resizing so masks match official runs bit-for-bit.
     if (base_h, base_w) != (h_hi, w_hi):
         valid_base = torch.empty((1, n_frames, base_h, base_w), dtype=torch.float32)
         depth_base = (
@@ -498,12 +501,22 @@ def run_diffueraser_inpainting(
                 if warped_depth_highres is not None
                 else None
             )
-            _, vb_ds, db_ds = downsample_masked_video_and_mask(
-                torch.zeros((e - s, 1, h_hi, w_hi), dtype=torch.float32),
-                vb,
-                (base_h, base_w),
-                depth_b1hw=db,
-            )
+            if cfg.prefill_holes:
+                _, vb_ds, db_ds = downsample_masked_video_and_mask(
+                    torch.zeros((e - s, 1, h_hi, w_hi), dtype=torch.float32),
+                    vb,
+                    (base_h, base_w),
+                    depth_b1hw=db,
+                )
+            else:
+                vb_ds = (
+                    F.interpolate(vb, size=(base_h, base_w), mode="nearest") > 0.5
+                ).float()
+                db_ds = (
+                    F.interpolate(db, size=(base_h, base_w), mode="nearest")
+                    if db is not None
+                    else None
+                )
             valid_base[:, s:e] = vb_ds.permute(1, 0, 2, 3)
             if depth_base is not None and db_ds is not None:
                 depth_base[:, s:e] = db_ds.permute(1, 0, 2, 3)
@@ -546,7 +559,10 @@ def run_diffueraser_inpainting(
         f"de_dilate={cfg.diffueraser_mask_dilation})"
     )
 
-    # Pre-build clean base-resolution RGB frames once (mask-normalized downsample + push-pull prefill)
+    # Pre-build base-resolution RGB frames once:
+    # - `prefill_holes=True` (warped video with black holes): mask-normalized downsample + push-pull prefill
+    # - `prefill_holes=False` (raw unwarped video for official pre-warp person erasure): clean bicubic
+    #   downsample of genuine RGB frames with zero push-pull distortion (matches official run_diffueraser.py)
     protect_r = max(int(cfg.mask_dilate) + 3, 6)
     base_rgb_u8 = np.empty((n_frames, base_h, base_w, 3), dtype=np.uint8)
     for g_s in range(0, n_frames, 16):
@@ -554,31 +570,39 @@ def run_diffueraser_inpainting(
         rgb_b = warped_highres[:, g_s:g_e].permute(1, 0, 2, 3).detach().cpu().float()
         if src_is_u8:
             rgb_b = rgb_b / 255.0
-        val_hi_b = valid_mask_highres[:, g_s:g_e].permute(1, 0, 2, 3).detach().cpu().float()
-        if (base_h, base_w) != (h_hi, w_hi):
-            rgb_base_b, val_base_b, _ = downsample_masked_video_and_mask(
-                rgb_b, val_hi_b, (base_h, base_w)
+        if cfg.prefill_holes:
+            val_hi_b = valid_mask_highres[:, g_s:g_e].permute(1, 0, 2, 3).detach().cpu().float()
+            if (base_h, base_w) != (h_hi, w_hi):
+                rgb_base_b, val_base_b, _ = downsample_masked_video_and_mask(
+                    rgb_b, val_hi_b, (base_h, base_w)
+                )
+            else:
+                rgb_base_b = rgb_b
+                val_base_b = (val_hi_b > 0.5).float()
+
+            fg_prot_b = None
+            if depth_base is not None:
+                dep_b = depth_base[:, g_s:g_e].permute(1, 0, 2, 3).detach().cpu().float()
+                fg_prot_b = compute_foreground_protection_mask(
+                    val_base_b,
+                    dep_b,
+                    protect_radius=protect_r,
+                    fg_depth_gap=fg_gap,
+                )
+
+            rgb_clean_b = prefill_holes_for_inpaint_input(
+                rgb_base_b,
+                val_base_b,
+                fg_protect_b1hw=fg_prot_b,
+                smooth_passes=2,
             )
         else:
-            rgb_base_b = rgb_b
-            val_base_b = (val_hi_b > 0.5).float()
-
-        fg_prot_b = None
-        if depth_base is not None:
-            dep_b = depth_base[:, g_s:g_e].permute(1, 0, 2, 3).detach().cpu().float()
-            fg_prot_b = compute_foreground_protection_mask(
-                val_base_b,
-                dep_b,
-                protect_radius=protect_r,
-                fg_depth_gap=fg_gap,
-            )
-
-        rgb_clean_b = prefill_holes_for_inpaint_input(
-            rgb_base_b,
-            val_base_b,
-            fg_protect_b1hw=fg_prot_b,
-            smooth_passes=2,
-        )
+            if (base_h, base_w) != (h_hi, w_hi):
+                rgb_clean_b = F.interpolate(
+                    rgb_b, size=(base_h, base_w), mode="bicubic", align_corners=False
+                ).clamp(0.0, 1.0)
+            else:
+                rgb_clean_b = rgb_b.clamp(0.0, 1.0)
         arr = (rgb_clean_b.clamp(0.0, 1.0).permute(0, 2, 3, 1).numpy() * 255.0 + 0.5).astype(
             np.uint8
         )
@@ -844,6 +868,7 @@ def run_diffueraser_inpainting(
                 "neighbor_length": neigh_len,
                 "ref_stride": ref_stride,
                 "blended": bool(cfg.blended),
+                "prefill_holes": bool(cfg.prefill_holes),
                 "onion_peel_prior": bool(cfg.onion_peel_prior),
                 "flow_only_prior_mask": bool(cfg.flow_only_prior_mask),
                 "prompt": cfg.prompt,

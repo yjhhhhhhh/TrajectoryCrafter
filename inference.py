@@ -388,7 +388,26 @@ def get_parser():
         '--diffueraser_mask_dilation',
         type=int,
         default=8,
-        help='DiffuEraser mask_dilation_iter (default: 8 matching official run_diffueraser.py to cleanly remove subject rim & foot shadows)',
+        help='DiffuEraser mask_dilation_iter for person erasure (default: 8 matching official run_diffueraser.py to cleanly remove subject rim & foot shadows)',
+    )
+    parser.add_argument(
+        '--diffueraser_border_mask_dilation',
+        type=int,
+        default=4,
+        help='DiffuEraser mask_dilation_iter for Stage 2 outer-border-only fill after pre-warp person erasure (default: 4 matching upstream diffueraser.py)',
+    )
+    parser.add_argument(
+        '--no_prewarp_fg_erase',
+        action='store_true',
+        default=False,
+        help='Disable Stage 1 pre-warp official full-people erasure (fall back to legacy single-pass post-warp erasure)',
+    )
+    parser.add_argument(
+        '--border_inpaint_backend',
+        type=str,
+        default='same',
+        choices=['same', 'diffueraser', 'propainter'],
+        help="Stage 2 outer-border-only inpainting backend after pre-warp person erasure: 'same' (default, matches --inpaint_backend), 'diffueraser', or 'propainter'",
     )
     parser.add_argument(
         '--diffueraser_subvideo_length',
@@ -615,14 +634,20 @@ def get_parser():
     parser.add_argument(
         '--fg_min_area_ratio',
         type=float,
-        default=0.005,
-        help='Minimum mean screen-area ratio for a SAM2 instance to be decoupled as foreground (drops tiny distant passersby, default: 0.005)',
+        default=0.0,
+        help='Minimum mean screen-area ratio for a SAM2 instance to be decoupled as foreground (default: 0.0 = keep ALL SAM2 people)',
     )
     parser.add_argument(
         '--fg_max_local_depth_ratio',
         type=float,
-        default=0.80,
-        help='Maximum depth ratio (instance / surrounding static background) to decouple as foreground (drops distant people & glass reflections, 0=off, default: 0.80)',
+        default=0.0,
+        help='Maximum depth ratio (instance / surrounding static background) to decouple as foreground (default: 0.0 = keep ALL SAM2 people including distant passersby)',
+    )
+    parser.add_argument(
+        '--matanyone_min_area_ratio',
+        type=float,
+        default=0.005,
+        help='Minimum screen-area ratio for running MatAnyone on an instance; smaller distant subjects automatically use fast tight 2px Guided Filter (default: 0.005)',
     )
     parser.add_argument(
         '--matanyone_root',

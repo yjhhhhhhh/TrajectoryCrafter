@@ -54,6 +54,7 @@ from models.stabilize_utils import (
     blend_warped_with_inpaint,
     estimate_smoothed_foreground_depths,
     harmonic_poisson_blend_batch,
+    inpaint_background_depth_under_masks,
     warp_and_composite_foreground_layer,
 )
 
@@ -598,11 +599,17 @@ class TestDiffuEraserStabilize(unittest.TestCase):
             self.assertEqual(defaults.diffueraser_ckpt, "2-Step")
             self.assertEqual(defaults.diffueraser_max_img_size, 960)
             self.assertEqual(defaults.diffueraser_mask_dilation, 8)
+            self.assertEqual(defaults.diffueraser_border_mask_dilation, 4)
+            self.assertFalse(defaults.no_prewarp_fg_erase)
+            self.assertEqual(defaults.border_inpaint_backend, "same")
             self.assertEqual(defaults.diffueraser_subvideo_length, 50)
             self.assertEqual(defaults.diffueraser_chunk_core, 150)
             self.assertEqual(defaults.diffueraser_chunk_context, 16)
             self.assertEqual(defaults.fg_bg_dilate_px, 0)
             self.assertEqual(defaults.fg_shadow_px, 0)
+            self.assertAlmostEqual(defaults.fg_min_area_ratio, 0.0)
+            self.assertAlmostEqual(defaults.fg_max_local_depth_ratio, 0.0)
+            self.assertAlmostEqual(defaults.matanyone_min_area_ratio, 0.005)
             self.assertFalse(defaults.diffueraser_no_blend)
             self.assertFalse(defaults.onion_peel_prior)
             self.assertFalse(defaults.no_onion_peel_prior)
@@ -626,6 +633,10 @@ class TestDiffuEraserStabilize(unittest.TestCase):
                 "--diffueraser_ckpt", "8-Step",
                 "--diffueraser_max_img_size", "768",
                 "--diffueraser_mask_dilation", "2",
+                "--diffueraser_border_mask_dilation", "3",
+                "--no_prewarp_fg_erase",
+                "--border_inpaint_backend", "propainter",
+                "--matanyone_min_area_ratio", "0.01",
                 "--diffueraser_chunk_core", "120",
                 "--diffueraser_chunk_context", "12",
                 "--diffueraser_no_blend",
@@ -639,6 +650,10 @@ class TestDiffuEraserStabilize(unittest.TestCase):
             ])
             self.assertEqual(custom.diffueraser_ckpt, "8-Step")
             self.assertEqual(custom.diffueraser_max_img_size, 768)
+            self.assertEqual(custom.diffueraser_border_mask_dilation, 3)
+            self.assertTrue(custom.no_prewarp_fg_erase)
+            self.assertEqual(custom.border_inpaint_backend, "propainter")
+            self.assertAlmostEqual(custom.matanyone_min_area_ratio, 0.01)
             self.assertTrue(custom.diffueraser_no_blend)
             self.assertTrue(custom.onion_peel_prior)
             self.assertTrue(custom.flow_only_mask)
@@ -1142,6 +1157,93 @@ class TestDiffuEraserStabilize(unittest.TestCase):
             if handle2 is not None:
                 handle2.remove()
         self.assertTrue(bool(tracker2["deadzone_accum"][2, 14, 22]))
+
+    # ------------------------------------------------------------------
+    # 17. Option B: Harmonic inverse-depth inpainting under erased subjects
+    # ------------------------------------------------------------------
+    def test_inpaint_background_depth_under_masks_planar_and_occluder_safe(self) -> None:
+        n, h, w = 2, 80, 96
+        yy, xx = torch.meshgrid(
+            torch.arange(h, dtype=torch.float32),
+            torch.arange(w, dtype=torch.float32),
+            indexing="ij",
+        )
+        # Exact tilted 3D perspective ground plane: 1/z = 0.04 + 0.0012*y + 0.0004*x
+        gt_inv_d = 0.04 + 0.0012 * yy + 0.0004 * xx
+        gt_d = (1.0 / gt_inv_d).view(1, 1, h, w).repeat(n, 1, 1, 1)
+
+        depths = gt_d.clone()
+        fg_mask = torch.zeros((n, 1, h, w), dtype=torch.bool)
+
+        # (a) Close main person at [y=20..64, x=32..56] with z=2.0m + 2px blur halo z=2.5m
+        fg_mask[:, :, 20:64, 32:56] = True
+        depths[:, :, 18:66, 30:58] = 2.5
+        depths[:, :, 20:64, 32:56] = 2.0
+
+        # (b) Distant passerby at [y=10..20, x=76..82] (z=22.0m) right next to a closer static column
+        #     at [y=8..24, x=72..76] (z=4.0m)
+        depths[:, :, 8:24, 72:76] = 4.0
+        fg_mask[:, :, 10:20, 76:82] = True
+        depths[:, :, 10:20, 76:82] = 22.0
+
+        filled = inpaint_background_depth_under_masks(
+            depths, fg_mask, dilate_px=2, mg_iters=16, fine_iters=40, device="cpu"
+        )
+        self.assertEqual(tuple(filled.shape), (n, 1, h, w))
+
+        # 1) Close person center recovers tilted ground plane accurately (<4% relative error)
+        rel_err = (
+            (filled[:, :, 24:60, 36:52] - gt_d[:, :, 24:60, 36:52]).abs()
+            / gt_d[:, :, 24:60, 36:52]
+        ).mean().item()
+        self.assertLess(rel_err, 0.04)
+        # 2px blur halo around close person is also cleaned (no 2.5m ring left!)
+        self.assertGreater(float(filled[0, 0, 19, 44].item()), float(gt_d[0, 0, 19, 44].item()) * 0.90)
+
+        # 2) Distant passerby behind-subject invariant: filled depth NEVER drops below 22.0m
+        self.assertGreaterEqual(float(filled[:, :, 10:20, 76:82].min().item()), 21.99)
+
+        # 3) Closer static column (4.0m) right next to distant passerby stays untouched at 4.0m!
+        self.assertAlmostEqual(float(filled[0, 0, 15, 75].item()), 4.0, places=3)
+
+    # ------------------------------------------------------------------
+    # 18. Option B: DiffuEraser `prefill_holes=False` raw official pre-warp mode
+    # ------------------------------------------------------------------
+    def test_diffueraser_prefill_holes_false_raw_prewarp_mode(self) -> None:
+        try:
+            import torchvision  # noqa: F401
+        except Exception:
+            self.skipTest("torchvision unavailable for MP4 I/O test")
+
+        root, w_root = _create_mock_diffueraser_repo(self.tmp_dir, external_weights=False)
+        n_frames, h, w = 8, 64, 96
+        raw_vid = torch.full((3, n_frames, h, w), 135, dtype=torch.uint8)
+        raw_vid[:, :, 16:48, 28:68] = 30  # dark person on grey plaza
+        bg_valid = torch.ones((1, n_frames, h, w), dtype=torch.float16)
+        bg_valid[:, :, 16:48, 28:68] = 0.0
+
+        cfg = DiffuEraserRunConfig(
+            diffueraser_root=root,
+            weights_dir=w_root,
+            ckpt="2-Step",
+            max_img_size=960,
+            mask_dilate=0,
+            diffueraser_mask_dilation=8,
+            blended=True,
+            prefill_holes=False,
+        )
+        out, meta = run_diffueraser_inpainting(
+            raw_vid, bg_valid, work_dir=self.tmp_dir / "_de_prewarp", cfg=cfg
+        )
+        self.assertEqual(tuple(out.shape), (3, n_frames, h, w))
+        self.assertFalse(meta["prefill_holes"])
+        self.assertEqual(meta["attempt_used"], 1)
+        # Masked person interior replaced by mock DiffuEraser green [40, 210, 60]
+        hole_rgb = out[:, :, 24:40, 36:60].mean(dim=(1, 2, 3)).numpy() * 255.0
+        self.assertGreater(hole_rgb[1], 180.0)
+        # Unmasked background stays untouched ~135
+        bg_rgb = out[:, :, 4:10, 4:10].mean(dim=(1, 2, 3)).numpy() * 255.0
+        np.testing.assert_allclose(bg_rgb, [135.0, 135.0, 135.0], atol=4.0)
 
 
 if __name__ == "__main__":

@@ -493,6 +493,21 @@ class TestLayeredFGStabilize(unittest.TestCase):
         self.assertEqual(int((filt_inst == 4).sum()), 0)
         self.assertEqual(int(filt_mask.sum().item()), int((filt_inst > 0).sum()))
 
+        # With Option B defaults (min_area_ratio=0.0, max_local_depth_ratio=0.0, min_visible_frames=1),
+        # ALL SAM2 instances (including tiny distant passersby and short tracks) are preserved!
+        all_mask, all_inst, all_stats = filter_foreground_instances(
+            fg_mask,
+            instance_ids_nhw=inst,
+            depths_n1hw=depths,
+            min_area_ratio=0.0,
+            min_visible_frames=1,
+            max_local_depth_ratio=0.0,
+        )
+        self.assertEqual(all_stats["kept_ids"], [1, 2, 3, 4])
+        self.assertEqual(all_stats["dropped"], {})
+        assert all_inst is not None
+        self.assertEqual(int(all_mask.sum().item()), int(fg_mask.sum().item()))
+
     # ------------------------------------------------------------------
     # 8. MatAnyone isolated runner with mid-video entry & SAM2 spatial envelope clamping
     # ------------------------------------------------------------------
@@ -573,6 +588,41 @@ for idx, _ in enumerate(frames):
         self.assertGreater(int(comp[0, 3, 26, 34]), 130)
         self.assertLess(int(comp[0, 3, 4, 4]), 60)
 
+        # Hybrid matting check: add a tiny distant passerby (ID 2, 3x4 px = 0.39% < 0.50% min_area)
+        # -> MatAnyone runs ONLY on large ID 1 while tiny ID 2 routes cleanly to tight Guided Filter
+        # and BOTH instances are composited onto bg & fg_only!
+        inst_hybrid = inst.copy()
+        inst_hybrid[:, 10:14, 6:9] = 2  # tiny 3x4px distant person
+        src_hybrid = src_u8.clone()
+        src_hybrid[:, 0, 10:14, 6:9] = 220
+        src_hybrid[:, 1, 10:14, 6:9] = 40
+        src_hybrid[:, 2, 10:14, 6:9] = 40
+        fg_hybrid = torch.from_numpy(inst_hybrid > 0).unsqueeze(1).to(torch.bool)
+
+        cfg_hyb = MatAnyoneRunConfig(
+            matanyone_root=mock_ma_root,
+            max_size=1080,
+            sam2_envelope_px=6,
+            min_area_ratio=0.005,
+            keep_tmp=False,
+        )
+        hyb_alphas, hyb_meta = run_matanyone_alpha_matting(
+            src_hybrid, fg_hybrid, work_dir=self.tmp_dir / "_ma_hyb", cfg=cfg_hyb, instance_ids_nhw=inst_hybrid
+        )
+        self.assertIn(1, hyb_alphas)
+        self.assertNotIn(2, hyb_alphas)
+        self.assertIn("2", hyb_meta["skipped_small_instances"])
+
+        comp_hyb, hstats, fg_only_hyb = warp_and_composite_foreground_layer(
+            bg, src_hybrid, fg_hybrid, eye, eye, K,
+            instance_ids_nhw=inst_hybrid, inst_alphas=hyb_alphas, shadow_extend_px=0, return_fg_only=True
+        )
+        self.assertEqual(hstats["matting_method"], "matanyone+guided_filter_hybrid")
+        # Both large ID 1 (140) and tiny ID 2 ([220, 40, 40]) appear sharply in comp and fg_only!
+        self.assertGreater(int(comp_hyb[0, 3, 26, 34]), 130)
+        self.assertGreater(int(comp_hyb[0, 3, 12, 7]), 180)
+        self.assertGreater(int(fg_only_hyb[0, 3, 12, 7]), 180)
+
     # ------------------------------------------------------------------
     # 9. CLI defaults, py_compile & shell script checks
     # ------------------------------------------------------------------
@@ -637,9 +687,13 @@ for idx, _ in enumerate(frames):
             self.assertEqual(defaults.fg_bg_dilate_px, 0)
             self.assertEqual(defaults.fg_shadow_px, 0)
             self.assertEqual(defaults.fg_matte_radius, 2)
-            self.assertAlmostEqual(defaults.fg_min_area_ratio, 0.005)
-            self.assertAlmostEqual(defaults.fg_max_local_depth_ratio, 0.80)
+            self.assertAlmostEqual(defaults.fg_min_area_ratio, 0.0)
+            self.assertAlmostEqual(defaults.fg_max_local_depth_ratio, 0.0)
+            self.assertAlmostEqual(defaults.matanyone_min_area_ratio, 0.005)
             self.assertAlmostEqual(defaults.fg_occl_depth_margin, 0.25)
+            self.assertFalse(defaults.no_prewarp_fg_erase)
+            self.assertEqual(defaults.border_inpaint_backend, "same")
+            self.assertEqual(defaults.diffueraser_border_mask_dilation, 4)
             self.assertEqual(defaults.matanyone_max_size, 1080)
             self.assertFalse(defaults.no_matanyone)
         finally:

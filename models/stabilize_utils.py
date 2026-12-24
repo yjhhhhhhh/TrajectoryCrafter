@@ -2290,6 +2290,9 @@ def refine_foreground_alpha_guided(
         return torch.zeros_like(fg_mask_b1hw, dtype=torch.float32)
 
     def_fg = _morph_erode_b1hw(fg_bool, int(erode_px))
+    if not bool(def_fg.any()):
+        # Preserve tiny distant subjects (e.g. 2-3px limbs) instead of collapsing them to 0.5 alpha
+        def_fg = fg_bool
     def_bg = ~_morph_dilate_b1hw(fg_bool, int(dilate_px))
 
     # Ensure the guided filter window always bridges both definite FG and definite BG
@@ -2660,6 +2663,141 @@ def estimate_smoothed_foreground_depths(
     return inst_depths, {"num_instances": len(unique_ids), "instances": inst_stats}
 
 
+def inpaint_background_depth_under_masks(
+    depths_n1hw: torch.Tensor,
+    fg_mask_n1hw: torch.Tensor,
+    *,
+    dilate_px: int = 2,
+    mg_iters: int = 16,
+    fine_iters: int = 32,
+    min_depth: float = 0.05,
+    batch_size: int = 16,
+    device: str | torch.device = "cpu",
+) -> torch.Tensor:
+    """Smoothly replace erased foreground depth bumps with surrounding static background depth.
+
+    Solves a multi-grid harmonic PDE `Delta(1/z) = 0` in inverse-depth (disparity) space
+    because perspective 3D planes (roads, sidewalks, walls) are exactly linear in `1/z`.
+    Enforces the physical behind-subject invariant `z_bg >= z_orig` inside each masked hole
+    so foreground human bumps vanish cleanly while distant passersby next to closer static
+    pillars never suffer artificial closer-depth bleed or self-occlusion.
+    """
+    import torch.nn.functional as F
+
+    if depths_n1hw.ndim != 4 or depths_n1hw.shape[1] != 1:
+        raise ValueError(f"Expected depths_n1hw [N,1,H,W], got {tuple(depths_n1hw.shape)}")
+    n_frames, _, d_h, d_w = depths_n1hw.shape
+    out_dtype = depths_n1hw.dtype
+    dev = torch.device(device)
+
+    out_cpu = depths_n1hw.detach().cpu().clone()
+    if not bool(fg_mask_n1hw.any()):
+        return out_cpu
+
+    lap_kernel = torch.tensor(
+        [[[[0.0, 0.25, 0.0], [0.25, 0.0, 0.25], [0.0, 0.25, 0.0]]]],
+        dtype=torch.float32,
+        device=dev,
+    )
+    dil_r = max(0, int(dilate_px))
+    step = max(1, int(batch_size))
+
+    for s in range(0, n_frames, step):
+        e = min(s + step, n_frames)
+        fg_b = fg_mask_n1hw[s:e].to(device=dev, dtype=torch.bool)
+        if not bool(fg_b.any()):
+            continue
+
+        d_b = depths_n1hw[s:e].to(device=dev, dtype=torch.float32)
+        if fg_b.shape[-2:] != (d_h, d_w):
+            fg_d = (
+                F.interpolate(fg_b.float(), size=(d_h, d_w), mode="nearest") > 0.5
+            )
+        else:
+            fg_d = fg_b
+
+        d_safe = d_b.clamp_min(float(min_depth))
+        inv_d = 1.0 / d_safe
+
+        # Include narrow DepthCrafter blur halo around subjects while protecting any
+        # static object that is sharply closer than the adjacent person (< 0.85 * z_fg).
+        if dil_r > 0:
+            fg_dil = _morph_dilate_b1hw(fg_d, dil_r)
+            halo = fg_dil & (~fg_d)
+            if bool(halo.any()):
+                fg_inv = torch.where(fg_d, inv_d, torch.zeros_like(inv_d))
+                local_max_fg_inv = F.max_pool2d(
+                    fg_inv, kernel_size=2 * dil_r + 1, stride=1, padding=dil_r
+                )
+                safe_halo = halo & (inv_d <= (local_max_fg_inv / 0.85))
+                hole = fg_d | safe_halo
+            else:
+                hole = fg_d
+        else:
+            hole = fg_d
+
+        if not bool(hole.any()):
+            continue
+
+        val0 = (~hole).float()
+        # Build mask-weighted downsample pyramid until holes vanish or image is tiny
+        pyr_inv: list[torch.Tensor] = [inv_d]
+        pyr_val: list[torch.Tensor] = [val0]
+        cur_inv = inv_d
+        cur_val = val0
+        while min(cur_inv.shape[-2], cur_inv.shape[-1]) > 4 and bool((cur_val < 0.5).any()):
+            ch, cw = int(cur_inv.shape[-2]), int(cur_inv.shape[-1])
+            pr, pb = cw % 2, ch % 2
+            if pr or pb:
+                cur_inv_p = F.pad(cur_inv, (0, pr, 0, pb), mode="replicate")
+                cur_val_p = F.pad(cur_val, (0, pr, 0, pb), mode="replicate")
+            else:
+                cur_inv_p = cur_inv
+                cur_val_p = cur_val
+            num = F.avg_pool2d(cur_inv_p * cur_val_p, kernel_size=2, stride=2)
+            den = F.avg_pool2d(cur_val_p, kernel_size=2, stride=2)
+            nxt_val = (den > 1e-4).float()
+            nxt_inv = torch.where(den > 1e-4, num / den.clamp_min(1e-4), torch.zeros_like(num))
+            pyr_inv.append(nxt_inv)
+            pyr_val.append(nxt_val)
+            cur_inv = nxt_inv
+            cur_val = nxt_val
+
+        # Initialize coarsest level with per-frame valid mean inverse depth where still empty
+        u = pyr_inv[-1].clone()
+        v_top = pyr_val[-1]
+        if bool((v_top < 0.5).any()):
+            valid_sum = (inv_d * val0).sum(dim=(2, 3), keepdim=True)
+            valid_cnt = val0.sum(dim=(2, 3), keepdim=True).clamp_min(1.0)
+            frame_mean = valid_sum / valid_cnt
+            u = torch.where(v_top > 0.5, u, frame_mean.expand_as(u))
+
+        # Unwind coarse-to-fine with 4-neighbor harmonic Jacobi smoothing
+        for lvl in range(len(pyr_inv) - 1, -1, -1):
+            lvl_inv = pyr_inv[lvl]
+            lvl_val = pyr_val[lvl]
+            if lvl < len(pyr_inv) - 1:
+                u = F.interpolate(
+                    u,
+                    size=(int(lvl_inv.shape[-2]), int(lvl_inv.shape[-1])),
+                    mode="bilinear",
+                    align_corners=False,
+                )
+            keep = lvl_val > 0.5
+            u = torch.where(keep, lvl_inv, u)
+            n_it = int(fine_iters) if lvl == 0 else int(mg_iters)
+            for _ in range(max(1, n_it)):
+                u_avg = F.conv2d(F.pad(u, (1, 1, 1, 1), mode="replicate"), lap_kernel)
+                u = torch.where(keep, lvl_inv, u_avg)
+
+        d_harm = 1.0 / u.clamp_min(1e-5)
+        # Physical behind-subject guarantee: background behind a visible person is >= person depth
+        d_filled = torch.where(hole, torch.maximum(d_harm, d_safe), d_b)
+        out_cpu[s:e] = d_filled.detach().cpu().to(dtype=out_dtype)
+
+    return out_cpu
+
+
 def compute_planar_billboard_homography(
     pose_s: torch.Tensor,
     pose_t: torch.Tensor,
@@ -2834,6 +2972,8 @@ def warp_and_composite_foreground_layer(
     total_fg_px = 0
     total_occl_px = 0
     shadow_frames = 0
+    used_matanyone = False
+    used_guided = False
 
     luma_w = torch.tensor([0.299, 0.587, 0.114], dtype=torch.float32, device=dev).view(1, 3, 1, 1)
 
@@ -2900,6 +3040,7 @@ def warp_and_composite_foreground_layer(
             #    otherwise tightened 2px RGB Guided-Filter trimap matting.
             if inst_alphas is not None and oid in inst_alphas:
                 alpha_src = inst_alphas[oid][i : i + 1].to(device=dev, dtype=torch.float32).clamp(0.0, 1.0)
+                used_matanyone = True
             else:
                 alpha_src = refine_foreground_alpha_guided(
                     src_i,
@@ -2909,6 +3050,7 @@ def warp_and_composite_foreground_layer(
                     guided_radius=int(matte_radius),
                     guided_eps=1e-4,
                 )
+                used_guided = True
             # 2. Foreground color decontamination & boundary extrapolation for ringing-free bicubic warp
             fg_clean = decontaminate_foreground_colors(
                 src_i, alpha_src, fg_thresh=0.88, grow_iters=4
@@ -2979,13 +3121,20 @@ def warp_and_composite_foreground_layer(
         if fg_only_u8 is not None and fg_layer is not None:
             fg_only_u8[:, i] = (fg_layer[0] * 255.0 + 0.5).to(torch.uint8).cpu()
 
+    if used_matanyone and used_guided:
+        matting_method = "matanyone+guided_filter_hybrid"
+    elif used_matanyone or (inst_alphas and len(inst_alphas) > 0):
+        matting_method = "matanyone"
+    else:
+        matting_method = "guided_filter_tight"
+
     stats = {
         "frames_total": n_frames,
         "frames_with_foreground": frames_composited,
         "frames_with_contact_shadow": shadow_frames,
         "mean_composited_fg_ratio": float(total_fg_px) / float(max(1, n_frames * h * w)),
         "static_occluder_gated_pixels": int(total_occl_px),
-        "matting_method": "matanyone" if inst_alphas else "guided_filter_tight",
+        "matting_method": matting_method,
         "matte_radius": int(matte_radius),
         "shadow_extend_px": int(shadow_extend_px),
         "occl_depth_margin": float(occl_depth_margin),

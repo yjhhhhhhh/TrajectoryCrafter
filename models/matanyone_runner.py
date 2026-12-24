@@ -32,6 +32,7 @@ class MatAnyoneRunConfig:
     r_dilate: int = 5
     warmup: int = 10
     sam2_envelope_px: int = 14
+    min_area_ratio: float = 0.005
     keep_tmp: bool = False
 
 
@@ -273,9 +274,56 @@ def run_matanyone_alpha_matting(
         inst_ids = [1] if bool(fg_mask_n1hw.any()) else []
 
     if not inst_ids:
-        return {}, {"enabled": True, "instances": 0, "reason": "no_foreground_instances"}
+        return {}, {"enabled": True, "instances": {}, "reason": "no_foreground_instances"}
 
-    # Export PNG frames once for all instances (lossless, zero H.264 re-compression blur)
+    # Selective MatAnyone gating: run hair-strand video matting on large prominent subjects
+    # while letting tiny distant passersby (< min_area_ratio) use fast tight 2px Guided Filter.
+    total_px = float(max(1, h * w))
+    min_area = max(0.0, float(cfg.min_area_ratio))
+    matanyone_ids: list[int] = []
+    skipped_small: dict[str, dict[str, Any]] = {}
+    for oid in inst_ids:
+        if instance_ids_nhw is not None:
+            per_f = np.array([int((instance_ids_nhw[t] == oid).sum()) for t in range(n_frames)], dtype=np.int64)
+        else:
+            per_f = np.array([int(fg_mask_n1hw[t, 0].sum().item()) for t in range(n_frames)], dtype=np.int64)
+        vis = per_f[per_f > 0]
+        if vis.size == 0:
+            continue
+        mean_area = float(vis.mean()) / total_px
+        max_area = float(vis.max()) / total_px
+        if min_area > 0.0 and mean_area < min_area and max_area < min_area * 1.5:
+            skipped_small[str(oid)] = {
+                "visible_frames": int(vis.size),
+                "mean_area_ratio": mean_area,
+                "max_area_ratio": max_area,
+                "fallback": "guided_filter_tight",
+            }
+        else:
+            matanyone_ids.append(oid)
+
+    if skipped_small:
+        print(
+            f"==> [MatAnyone] Refining {len(matanyone_ids)} large instance(s) {matanyone_ids}; "
+            f"routing {len(skipped_small)} small distant instance(s) "
+            f"{[int(k) for k in skipped_small]} (< {min_area*100:.2f}% area) to tight Guided Filter.",
+            flush=True,
+        )
+
+    if not matanyone_ids:
+        return {}, {
+            "enabled": True,
+            "matanyone_root": str(root),
+            "script": script_path.name,
+            "checkpoint": str(ckpt_path) if ckpt_path is not None else "auto/default",
+            "max_size": int(cfg.max_size),
+            "sam2_envelope_px": int(cfg.sam2_envelope_px),
+            "min_area_ratio": min_area,
+            "instances": {},
+            "skipped_small_instances": skipped_small,
+        }
+
+    # Export PNG frames once for all selected instances (lossless, zero H.264 re-compression blur)
     for i in range(n_frames):
         arr = src_frames_u8[i].detach().cpu().permute(1, 2, 0).numpy()
         Image.fromarray(arr, mode="RGB").save(frames_dir / f"{i:05d}.png")
@@ -283,7 +331,7 @@ def run_matanyone_alpha_matting(
     inst_alphas: dict[int, torch.Tensor] = {}
     inst_meta: dict[str, Any] = {}
 
-    for oid in inst_ids:
+    for oid in matanyone_ids:
         if instance_ids_nhw is not None:
             m_n1hw = torch.from_numpy(instance_ids_nhw == oid).unsqueeze(1).to(torch.bool)
         else:
@@ -388,6 +436,8 @@ def run_matanyone_alpha_matting(
         "checkpoint": str(ckpt_path) if ckpt_path is not None else "auto/default",
         "max_size": int(cfg.max_size),
         "sam2_envelope_px": int(cfg.sam2_envelope_px),
+        "min_area_ratio": min_area,
         "instances": inst_meta,
+        "skipped_small_instances": skipped_small,
     }
     return inst_alphas, meta
