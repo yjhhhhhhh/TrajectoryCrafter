@@ -375,45 +375,26 @@ def get_parser():
     parser.add_argument(
         '--diffueraser_ckpt',
         type=str,
-        default='2-Step',
-        help="DiffuEraser PCM checkpoint preset (default: '2-Step' matching official run_diffueraser.py; e.g. '2-Step', '4-Step', 'Normal CFG 4-Step')",
+        default='Normal CFG 4-Step',
+        help="DiffuEraser PCM checkpoint preset (default: 'Normal CFG 4-Step', auto-falls back cleanly to '4-Step' -> '2-Step' if missing)",
     )
     parser.add_argument(
         '--diffueraser_max_img_size',
         type=int,
-        default=960,
-        help='DiffuEraser max_img_size long edge for attempt 1 (default: 960 matching official run_diffueraser.py; auto-falls back on OOM)',
+        default=1280,
+        help='DiffuEraser max_img_size long edge for attempt 1 (default: 1280 = 1:1 native 720p; auto-falls back to 960/768/640/512 on OOM)',
     )
     parser.add_argument(
         '--diffueraser_mask_dilation',
         type=int,
-        default=8,
-        help='DiffuEraser mask_dilation_iter for person erasure (default: 8 matching official run_diffueraser.py to cleanly remove subject rim & foot shadows)',
-    )
-    parser.add_argument(
-        '--diffueraser_border_mask_dilation',
-        type=int,
-        default=4,
-        help='DiffuEraser mask_dilation_iter for Stage 2 outer-border-only fill after pre-warp person erasure (default: 4 matching upstream diffueraser.py)',
-    )
-    parser.add_argument(
-        '--no_prewarp_fg_erase',
-        action='store_true',
-        default=False,
-        help='Disable Stage 1 pre-warp official full-people erasure (fall back to legacy single-pass post-warp erasure)',
-    )
-    parser.add_argument(
-        '--border_inpaint_backend',
-        type=str,
-        default='same',
-        choices=['same', 'diffueraser', 'propainter'],
-        help="Stage 2 outer-border-only inpainting backend after pre-warp person erasure: 'same' (default, matches --inpaint_backend), 'diffueraser', or 'propainter'",
+        default=0,
+        help='DiffuEraser mask_dilation_iter (default: 0 for zero extra outward expansion beyond fg_bg_dilate_px)',
     )
     parser.add_argument(
         '--diffueraser_subvideo_length',
         type=int,
-        default=50,
-        help='DiffuEraser ProPainter-prior subvideo_length for attempt 1 (default: 50 matching official run_diffueraser.py)',
+        default=32,
+        help='DiffuEraser ProPainter-prior subvideo_length for attempt 1 (default: 32 for 1280p on 24GB GPU)',
     )
     parser.add_argument(
         '--diffueraser_neighbor_length',
@@ -430,8 +411,8 @@ def get_parser():
     parser.add_argument(
         '--diffueraser_chunk_core',
         type=int,
-        default=150,
-        help='Outer chunk core frame count for long-video DiffuEraser inference (default: 150)',
+        default=120,
+        help='Outer chunk core frame count for long-video DiffuEraser inference (default: 120)',
     )
     parser.add_argument(
         '--diffueraser_chunk_context',
@@ -443,37 +424,25 @@ def get_parser():
         '--diffueraser_no_blend',
         action='store_true',
         default=False,
-        help='Disable DiffuEraser internal 21x21 Gaussian mask blending (default: enabled matching official run_diffueraser.py)',
-    )
-    parser.add_argument(
-        '--onion_peel_prior',
-        action='store_true',
-        default=False,
-        help='Opt-in experimental 3x3 valid-edge onion-peel prior replacement on ProPainter dead-zones (default: off = official ProPainter)',
+        help='Disable DiffuEraser internal 21x21 Gaussian mask blending (forced off when fg_decouple is active)',
     )
     parser.add_argument(
         '--no_onion_peel_prior',
         action='store_true',
         default=False,
-        help='Explicitly disable 3x3 onion-peel prior replacement (already off by default)',
-    )
-    parser.add_argument(
-        '--flow_only_mask',
-        action='store_true',
-        default=False,
-        help='Opt-in experimental ProPainter flow-only dead-zone handoff (default: off = official full mask)',
+        help='Disable 3x3 valid-edge onion-peel prior replacement on ProPainter optical-flow dead-zones',
     )
     parser.add_argument(
         '--no_flow_only_mask',
         action='store_true',
         default=False,
-        help='Explicitly disable ProPainter flow-only dead-zone handoff (already off by default)',
+        help='Disable ProPainter flow-only dead-zone handoff (run DiffuEraser over the entire hole mask instead of only optical-flow dead-zones)',
     )
     parser.add_argument(
         '--diffueraser_prompt',
         type=str,
         default=None,
-        help='Optional manual background prompt for DiffuEraser (default: empty matching official run_diffueraser.py)',
+        help='Manual pure-background prompt for DiffuEraser (default: auto-generated via BLIP-2 on person-free surrounding scenery)',
     )
     parser.add_argument(
         '--diffueraser_negative_prompt',
@@ -485,19 +454,13 @@ def get_parser():
         '--diffueraser_guidance_scale',
         type=float,
         default=None,
-        help='Override DiffuEraser CFG guidance_scale (default: 0.0 matching official run_diffueraser.py)',
-    )
-    parser.add_argument(
-        '--auto_bg_prompt',
-        action='store_true',
-        default=False,
-        help='Opt-in automatic BLIP-2 pure-background prompt generation for DiffuEraser (default: off = official empty prompt)',
+        help='Override DiffuEraser CFG guidance_scale (default: auto 3.5 for Normal CFG 4-Step, 1.5 for 4-Step smallcfg with prompt)',
     )
     parser.add_argument(
         '--no_auto_bg_prompt',
         action='store_true',
         default=False,
-        help='Explicitly disable automatic BLIP-2 pure-background prompt generation (already off by default)',
+        help='Disable automatic BLIP-2 pure-background prompt generation for DiffuEraser',
     )
     parser.add_argument(
         '--multiframe_bg_fill',
@@ -512,16 +475,10 @@ def get_parser():
         help='Explicitly disable multi-frame 3D temporal static background backfill (already off by default)',
     )
     parser.add_argument(
-        '--poisson_blend',
-        action='store_true',
-        default=False,
-        help='Opt-in zero-expansion Harmonic/Poisson seamless blending for bg_clean.mp4 (default: off = official soft feather)',
-    )
-    parser.add_argument(
         '--no_poisson_blend',
         action='store_true',
         default=False,
-        help='Explicitly disable Harmonic/Poisson seamless blending (already off by default)',
+        help='Disable zero-expansion Harmonic/Poisson seamless blending for bg_clean.mp4 (fallback to linear feather)',
     )
     parser.add_argument(
         '--crop_ratio',
@@ -610,8 +567,8 @@ def get_parser():
     parser.add_argument(
         '--fg_bg_dilate_px',
         type=int,
-        default=0,
-        help='Dilation radius (px) around foreground mask removed from static background before warping (default: 0; DiffuEraser applies official mask_dilation_iter=8 internally)',
+        default=3,
+        help='Dilation radius (px) around foreground mask removed from static background before warping/inpainting (default: 3 = removes 1-2px clothing/white fringe into hole mask)',
     )
     parser.add_argument(
         '--fg_shadow_px',
@@ -634,20 +591,14 @@ def get_parser():
     parser.add_argument(
         '--fg_min_area_ratio',
         type=float,
-        default=0.0,
-        help='Minimum mean screen-area ratio for a SAM2 instance to be decoupled as foreground (default: 0.0 = keep ALL SAM2 people)',
+        default=0.005,
+        help='Minimum mean screen-area ratio for a SAM2 instance to be decoupled as foreground (drops tiny distant passersby, default: 0.005)',
     )
     parser.add_argument(
         '--fg_max_local_depth_ratio',
         type=float,
-        default=0.0,
-        help='Maximum depth ratio (instance / surrounding static background) to decouple as foreground (default: 0.0 = keep ALL SAM2 people including distant passersby)',
-    )
-    parser.add_argument(
-        '--matanyone_min_area_ratio',
-        type=float,
-        default=0.005,
-        help='Minimum screen-area ratio for running MatAnyone on an instance; smaller distant subjects automatically use fast tight 2px Guided Filter (default: 0.005)',
+        default=0.80,
+        help='Maximum depth ratio (instance / surrounding static background) to decouple as foreground (drops distant people & glass reflections, 0=off, default: 0.80)',
     )
     parser.add_argument(
         '--matanyone_root',

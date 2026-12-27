@@ -71,15 +71,12 @@ GSAM2_BOX_THRESH="0.35"
 GSAM2_TEXT_THRESH="0.25"
 GSAM2_MAX_SIDE="0"            # 0 = full original resolution for crisp SAM2 boundaries
 COLMAP_MASK_DILATE="8"
-FG_BG_DILATE="0"              # 0px pre-warp; DiffuEraser applies official mask_dilation_iter=8 internally
-FG_SHADOW_PX="0"              # 0px = handled cleanly by DiffuEraser mask_dilation_iter=8
-FG_MATTE_RADIUS="2"           # Tight 2px RGB Guided-Filter matting (when MatAnyone is off or small subject)
+FG_BG_DILATE="3"              # 3px = cleanly absorbs 1-2px clothing/white rim into hole mask without over-blurring BG
+FG_SHADOW_PX="0"              # 0px = do not carve extra sidewalk band under shoes by default
+FG_MATTE_RADIUS="2"           # Tight 2px RGB Guided-Filter matting (when MatAnyone is off)
 FG_OCCL_MARGIN="0.25"
-FG_MIN_AREA_RATIO="0.0"       # 0.0 = keep ALL SAM2-segmented people (erase all & composite all back)
-FG_MAX_LOCAL_DEPTH_RATIO="0.0" # 0.0 = keep ALL SAM2-segmented people including distant passersby
-MATANYONE_MIN_AREA_RATIO="0.005" # Run MatAnyone on large subjects (>=0.5% area); small passersby use fast Guided Filter
-NO_PREWARP_FG_ERASE="false"   # false = Stage-1 official DiffuEraser pre-warp erasure -> Stage-2 warp + outer-border fill -> Stage-3 composite all
-BORDER_INPAINT_BACKEND="same" # Stage-2 outer-border fill backend: "same", "diffueraser", or "propainter"
+FG_MIN_AREA_RATIO="0.005"     # Auto-filter distant background pedestrians (<0.5% screen area)
+FG_MAX_LOCAL_DEPTH_RATIO="0.80" # Auto-filter distant people & glass reflections (depth ~= bg)
 EXTERNAL_FG_MASK_DIR=""
 INPAINT_BACKEND="diffueraser" # "diffueraser" (default, diffusion inpainting), "propainter", or "diffusion" (legacy 5B)
 CROP_RATIO="0.0"              # 0.0 = no crop; e.g. 0.06 removes ~3% per side to shrink extreme holes
@@ -92,27 +89,22 @@ FLYING_PIXEL_THRESH="0.08"    # Filter steep depth-ramp flying pixels before 6do
 DEPTH_WINDOW_SIZE=""
 DEPTH_OVERLAP=""
 DEPTH_VAE_CHUNK="0"
-DIFFUERASER_CKPT="2-Step"
-DIFFUERASER_MAX_IMG_SIZE="960"
-DIFFUERASER_MASK_DILATION="8"
-DIFFUERASER_BORDER_MASK_DILATION="4"
-DIFFUERASER_SUBVIDEO_LEN="50"
+DIFFUERASER_CKPT="Normal CFG 4-Step"
+DIFFUERASER_MAX_IMG_SIZE="1280"
+DIFFUERASER_MASK_DILATION="0"
+DIFFUERASER_SUBVIDEO_LEN="32"
 DIFFUERASER_NEIGHBOR_LEN="10"
 DIFFUERASER_REF_STRIDE="10"
-DIFFUERASER_CHUNK_CORE="150"
+DIFFUERASER_CHUNK_CORE="120"
 DIFFUERASER_CHUNK_CONTEXT="16"
 DIFFUERASER_NO_BLEND="false"
 DIFFUERASER_BG_PROMPT=""
 DIFFUERASER_CFG=""
-AUTO_BG_PROMPT="false"
 NO_AUTO_BG_PROMPT="false"
-ONION_PEEL_PRIOR="false"
 NO_ONION_PEEL_PRIOR="false"
-FLOW_ONLY_MASK="false"
 NO_FLOW_ONLY_MASK="false"
 MULTIFRAME_BG_FILL="false"
 NO_MULTIFRAME_BG_FILL="false"
-POISSON_BLEND="false"
 NO_POISSON_BLEND="false"
 PROPAINTER_SCALE="1.0"        # Initial ProPainter scale (1.0 = full base res; auto-fallbacks on OOM)
 PROPAINTER_MASK_DILATE="2"    # Depth-safe hole mask dilation px before ProPainter
@@ -158,27 +150,20 @@ Options:
   --diffueraser-root <dir>        DiffuEraser repo root (default: auto-detect ~/preprocess/DiffuEraser or ${DATA_ROOT}/DiffuEraser)
   --diffueraser-python <python>   Optional Python binary for DiffuEraser subprocess (default: auto-detect)
   --diffueraser-weights <dir>     Optional DiffuEraser weights root (default: <DiffuEraser>/weights or checkpoints/DiffuEraser)
-  --diffueraser-ckpt <preset>     DiffuEraser PCM checkpoint preset (default: 2-Step matching official run_diffueraser.py)
-  --diffueraser-max-img-size <px> DiffuEraser max_img_size for attempt 1 (default: 960 matching official run_diffueraser.py)
-  --diffueraser-mask-dilation <n> DiffuEraser mask_dilation_iter for person erasure (default: 8 matching official run_diffueraser.py)
-  --diffueraser-border-mask-dilation <n> DiffuEraser mask_dilation_iter for Stage-2 outer-border fill (default: 4)
-  --no-prewarp-fg-erase           Disable Stage-1 pre-warp official full-people erasure (use legacy single-pass post-warp)
-  --border-inpaint-backend <name> Stage-2 outer-border fill backend: same (default), diffueraser, or propainter
-  --diffueraser-chunk-core <n>    Outer chunk core frames for long-video DiffuEraser (default: 150)
+  --diffueraser-ckpt <preset>     DiffuEraser PCM checkpoint preset (default: Normal CFG 4-Step; auto-falls back to 4-Step/2-Step)
+  --diffueraser-max-img-size <px> DiffuEraser max_img_size for attempt 1 (default: 1280 = 1:1 720p; auto-fallbacks on OOM)
+  --diffueraser-mask-dilation <n> DiffuEraser mask_dilation_iter (default: 0 for zero extra outward expansion)
+  --diffueraser-chunk-core <n>    Outer chunk core frames for long-video DiffuEraser (default: 120)
   --diffueraser-chunk-context <n> Symmetric context frames around each DiffuEraser chunk (default: 16)
-  --diffueraser-no-blend          Disable DiffuEraser internal 21x21 Gaussian blending (default: on)
-  --bg-prompt <text>              Optional manual background prompt for DiffuEraser (default: empty matching official)
-  --diffueraser-cfg <float>       Override DiffuEraser CFG guidance scale (default: 0.0 matching official)
-  --auto-bg-prompt                Enable experimental automatic BLIP-2 background prompt (default: off)
-  --no-auto-bg-prompt             Disable automatic BLIP-2 background prompt (default)
-  --onion-peel-prior              Enable experimental 3x3 onion-peel prior hook (default: off = official ProPainter)
-  --no-onion-peel-prior           Disable 3x3 onion-peel prior hook (default)
-  --flow-only-mask                Enable experimental ProPainter flow-only dead-zone handoff (default: off)
-  --no-flow-only-mask             Disable ProPainter flow-only dead-zone handoff (default)
+  --diffueraser-no-blend          Disable DiffuEraser internal Gaussian blending
+  --bg-prompt <text>              Manual pure-background prompt for DiffuEraser (default: auto BLIP-2 on surrounding scenery)
+  --diffueraser-cfg <float>       Override DiffuEraser CFG guidance scale (default: auto 3.5 for Normal CFG / 1.5 for 4-Step)
+  --no-auto-bg-prompt             Disable automatic BLIP-2 pure-background prompt generation
+  --no-onion-peel-prior           Disable 3x3 valid-edge onion-peel prior replacement on optical-flow dead-zones
+  --no-flow-only-mask             Disable ProPainter flow-only dead-zone handoff (diffuse full hole mask)
   --multiframe-bg-fill            Enable experimental multi-frame 3D static background backfill (default: off)
   --no-multiframe-bg-fill         Disable multi-frame 3D static background backfill (default)
-  --poisson-blend                 Enable experimental Harmonic/Poisson seamless blending (default: off = official feather)
-  --no-poisson-blend              Disable Harmonic/Poisson seamless blending (default)
+  --no-poisson-blend              Disable zero-expansion Harmonic/Poisson seamless blending for bg_clean.mp4
   --crop-ratio <float>            Optional center-crop ratio in [0.0, 0.4] before inpainting (default: 0.0)
   --out-max-res <int>             Max long edge for HD warp & output (1280=720p default, 1920=1080p, 0=proc res)
   --fg-depth-gap <float>          Relative depth threshold for foreground contour protection (default: 0.18)
@@ -216,13 +201,12 @@ Options:
   --gsam2-max-side <int>          Max image long edge passed to SAM2 tracker (0=full res default)
   --colmap-mask-dilate <px>       Foreground exclusion dilation (px) for GLOMAP/COLMAP SIFT (default: 8)
   --fg-mask-dir <dir>             Reuse precomputed aligned foreground binary masks (skips SAM2)
-  --fg-bg-dilate <px>             Foreground removal dilation (px) on static BG before warp (default: 0)
+  --fg-bg-dilate <px>             Foreground removal dilation (px) on static BG before warp (default: 3)
   --fg-shadow-px <px>             Downward foot contact-shadow band in px (0=off, default: 0)
   --fg-matte-radius <px>          Tight RGB Guided-Filter alpha matting radius (default: 2)
   --fg-occl-margin <float>        Static-in-front-of-dynamic occlusion depth margin (default: 0.25)
-  --fg-min-area <float>           Min screen-area ratio to keep a SAM2 subject (default: 0.0 = keep ALL people)
-  --fg-max-depth-ratio <float>    Max instance/surrounding-BG depth ratio to keep (default: 0.0 = keep ALL people)
-  --matanyone-min-area <float>    Min area ratio for MatAnyone (default: 0.005; smaller subjects auto-use fast Guided Filter)
+  --fg-min-area <float>           Min screen-area ratio to keep a SAM2 subject (default: 0.005)
+  --fg-max-depth-ratio <float>    Max instance/surrounding-BG depth ratio to keep (default: 0.80)
   --matanyone-root <dir>          Optional pq-yang/MatAnyone repo for hair-strand video matting
   --matanyone-python <python>     Optional Python binary for MatAnyone
   --matanyone-ckpt <pth>          Optional explicit MatAnyone checkpoint path
@@ -260,9 +244,6 @@ while [[ $# -gt 0 ]]; do
         --diffueraser-ckpt)           DIFFUERASER_CKPT="$2"; shift 2 ;;
         --diffueraser-max-img-size)   DIFFUERASER_MAX_IMG_SIZE="$2"; shift 2 ;;
         --diffueraser-mask-dilation)  DIFFUERASER_MASK_DILATION="$2"; shift 2 ;;
-        --diffueraser-border-mask-dilation) DIFFUERASER_BORDER_MASK_DILATION="$2"; shift 2 ;;
-        --no-prewarp-fg-erase)        NO_PREWARP_FG_ERASE="true"; shift ;;
-        --border-inpaint-backend)     BORDER_INPAINT_BACKEND="$2"; shift 2 ;;
         --diffueraser-subvideo-length) DIFFUERASER_SUBVIDEO_LEN="$2"; shift 2 ;;
         --diffueraser-neighbor-length) DIFFUERASER_NEIGHBOR_LEN="$2"; shift 2 ;;
         --diffueraser-ref-stride)     DIFFUERASER_REF_STRIDE="$2"; shift 2 ;;
@@ -271,15 +252,11 @@ while [[ $# -gt 0 ]]; do
         --diffueraser-no-blend)       DIFFUERASER_NO_BLEND="true"; shift ;;
         --bg-prompt)                  DIFFUERASER_BG_PROMPT="$2"; shift 2 ;;
         --diffueraser-cfg)            DIFFUERASER_CFG="$2"; shift 2 ;;
-        --auto-bg-prompt)             AUTO_BG_PROMPT="true"; shift ;;
         --no-auto-bg-prompt)          NO_AUTO_BG_PROMPT="true"; shift ;;
-        --onion-peel-prior)           ONION_PEEL_PRIOR="true"; shift ;;
         --no-onion-peel-prior)        NO_ONION_PEEL_PRIOR="true"; shift ;;
-        --flow-only-mask)             FLOW_ONLY_MASK="true"; shift ;;
         --no-flow-only-mask)          NO_FLOW_ONLY_MASK="true"; shift ;;
         --multiframe-bg-fill)         MULTIFRAME_BG_FILL="true"; shift ;;
         --no-multiframe-bg-fill)      NO_MULTIFRAME_BG_FILL="true"; shift ;;
-        --poisson-blend)              POISSON_BLEND="true"; shift ;;
         --no-poisson-blend)           NO_POISSON_BLEND="true"; shift ;;
         --crop-ratio)                 CROP_RATIO="$2"; shift 2 ;;
         --out-max-res)                OUT_MAX_RES="$2"; shift 2 ;;
@@ -326,7 +303,6 @@ while [[ $# -gt 0 ]]; do
         --fg-occl-margin)             FG_OCCL_MARGIN="$2"; shift 2 ;;
         --fg-min-area)                FG_MIN_AREA_RATIO="$2"; shift 2 ;;
         --fg-max-depth-ratio)         FG_MAX_LOCAL_DEPTH_RATIO="$2"; shift 2 ;;
-        --matanyone-min-area)         MATANYONE_MIN_AREA_RATIO="$2"; shift 2 ;;
         --matanyone-root)             MATANYONE_ROOT="$2"; shift 2 ;;
         --matanyone-python)           MATANYONE_PYTHON="$2"; shift 2 ;;
         --matanyone-ckpt)             MATANYONE_CKPT="$2"; shift 2 ;;
@@ -369,10 +345,6 @@ if [[ "${INPAINT_BACKEND}" != "diffueraser" && "${INPAINT_BACKEND}" != "propaint
     echo "[ERROR] Invalid --inpaint-backend: '${INPAINT_BACKEND}' (must be 'diffueraser', 'propainter', or 'diffusion')." >&2
     exit 1
 fi
-if [[ "${BORDER_INPAINT_BACKEND}" != "same" && "${BORDER_INPAINT_BACKEND}" != "diffueraser" && "${BORDER_INPAINT_BACKEND}" != "propainter" ]]; then
-    echo "[ERROR] Invalid --border-inpaint-backend: '${BORDER_INPAINT_BACKEND}' (must be 'same', 'diffueraser', or 'propainter')." >&2
-    exit 1
-fi
 
 if [[ ! -f "${DIFFUERASER_ROOT}/diffueraser/diffueraser.py" ]]; then
     for cand in "${HOME}/preprocess/DiffuEraser" "${DATA_ROOT}/DiffuEraser" "${HOME}/DiffuEraser"; do
@@ -412,7 +384,7 @@ if [[ "${INPAINT_BACKEND}" == "diffueraser" && "${TRAJ_ONLY}" != "true" && "${RE
     fi
 fi
 
-if [[ ( "${INPAINT_BACKEND}" == "propainter" || "${BORDER_INPAINT_BACKEND}" == "propainter" ) && "${TRAJ_ONLY}" != "true" && "${RENDER_ONLY}" != "true" ]]; then
+if [[ "${INPAINT_BACKEND}" == "propainter" && "${TRAJ_ONLY}" != "true" && "${RENDER_ONLY}" != "true" ]]; then
     if [[ ! -f "${PROPAINTER_ROOT}/inference_propainter.py" ]]; then
         echo "[ERROR] ProPainter inference script not found: ${PROPAINTER_ROOT}/inference_propainter.py" >&2
         echo "        Place ProPainter at ${PROPAINTER_ROOT} or override via --propainter-root <dir>." >&2
@@ -650,10 +622,10 @@ echo " Backend     : ${INPAINT_BACKEND}"
 echo " Out Max Res : ${OUT_MAX_RES}"
 echo " Crop Ratio  : ${CROP_RATIO}"
 if [[ "${FG_DECOUPLE}" == "true" ]]; then
-    echo " FG Decouple : on (prompt=\"${FG_PROMPT}\", prewarp_erase=$( [[ "${NO_PREWARP_FG_ERASE}" == "true" ]] && echo "off" || echo "on" ), border_backend=${BORDER_INPAINT_BACKEND}, min_area=${FG_MIN_AREA_RATIO})"
+    echo " FG Decouple : on (prompt=\"${FG_PROMPT}\", bg_dilate=${FG_BG_DILATE}px, shadow=${FG_SHADOW_PX}px, min_area=${FG_MIN_AREA_RATIO})"
     echo " GroundSAM2  : ${GSAM2_ROOT} (max_side=${GSAM2_MAX_SIDE}, python=${GSAM2_PYTHON:-auto})"
     if [[ "${NO_MATANYONE}" != "true" && -n "${MATANYONE_ROOT}" ]]; then
-        echo " MatAnyone   : ${MATANYONE_ROOT} (ckpt=${MATANYONE_CKPT:-auto}, max_size=${MATANYONE_MAX_SIZE}, min_area=${MATANYONE_MIN_AREA_RATIO})"
+        echo " MatAnyone   : ${MATANYONE_ROOT} (ckpt=${MATANYONE_CKPT:-auto}, max_size=${MATANYONE_MAX_SIZE})"
     else
         echo " MatAnyone   : off (using tight ${FG_MATTE_RADIUS}px Guided-Filter matting)"
     fi
@@ -765,8 +737,6 @@ TC_CMD=(
     --diffueraser_ckpt "${DIFFUERASER_CKPT}"
     --diffueraser_max_img_size "${DIFFUERASER_MAX_IMG_SIZE}"
     --diffueraser_mask_dilation "${DIFFUERASER_MASK_DILATION}"
-    --diffueraser_border_mask_dilation "${DIFFUERASER_BORDER_MASK_DILATION}"
-    --border_inpaint_backend "${BORDER_INPAINT_BACKEND}"
     --diffueraser_subvideo_length "${DIFFUERASER_SUBVIDEO_LEN}"
     --diffueraser_neighbor_length "${DIFFUERASER_NEIGHBOR_LEN}"
     --diffueraser_ref_stride "${DIFFUERASER_REF_STRIDE}"
@@ -826,29 +796,17 @@ fi
 if [[ "${DIFFUERASER_NO_BLEND}" == "true" ]]; then
     TC_CMD+=(--diffueraser_no_blend)
 fi
-if [[ "${NO_PREWARP_FG_ERASE}" == "true" ]]; then
-    TC_CMD+=(--no_prewarp_fg_erase)
-fi
 if [[ -n "${DIFFUERASER_BG_PROMPT}" ]]; then
     TC_CMD+=(--diffueraser_prompt "${DIFFUERASER_BG_PROMPT}")
 fi
 if [[ -n "${DIFFUERASER_CFG}" ]]; then
     TC_CMD+=(--diffueraser_guidance_scale "${DIFFUERASER_CFG}")
 fi
-if [[ "${AUTO_BG_PROMPT}" == "true" ]]; then
-    TC_CMD+=(--auto_bg_prompt)
-fi
 if [[ "${NO_AUTO_BG_PROMPT}" == "true" ]]; then
     TC_CMD+=(--no_auto_bg_prompt)
 fi
-if [[ "${ONION_PEEL_PRIOR}" == "true" ]]; then
-    TC_CMD+=(--onion_peel_prior)
-fi
 if [[ "${NO_ONION_PEEL_PRIOR}" == "true" ]]; then
     TC_CMD+=(--no_onion_peel_prior)
-fi
-if [[ "${FLOW_ONLY_MASK}" == "true" ]]; then
-    TC_CMD+=(--flow_only_mask)
 fi
 if [[ "${NO_FLOW_ONLY_MASK}" == "true" ]]; then
     TC_CMD+=(--no_flow_only_mask)
@@ -858,9 +816,6 @@ if [[ "${MULTIFRAME_BG_FILL}" == "true" ]]; then
 fi
 if [[ "${NO_MULTIFRAME_BG_FILL}" == "true" ]]; then
     TC_CMD+=(--no_multiframe_bg_fill)
-fi
-if [[ "${POISSON_BLEND}" == "true" ]]; then
-    TC_CMD+=(--poisson_blend)
 fi
 if [[ "${NO_POISSON_BLEND}" == "true" ]]; then
     TC_CMD+=(--no_poisson_blend)
@@ -898,7 +853,7 @@ else
     if [[ "${NO_MATANYONE}" == "true" ]]; then
         TC_CMD+=(--no_matanyone)
     elif [[ -n "${MATANYONE_ROOT}" ]]; then
-        TC_CMD+=(--matanyone_root "${MATANYONE_ROOT}" --matanyone_max_size "${MATANYONE_MAX_SIZE}" --matanyone_min_area_ratio "${MATANYONE_MIN_AREA_RATIO}")
+        TC_CMD+=(--matanyone_root "${MATANYONE_ROOT}" --matanyone_max_size "${MATANYONE_MAX_SIZE}")
         if [[ -n "${MATANYONE_PYTHON}" ]]; then
             TC_CMD+=(--matanyone_python "${MATANYONE_PYTHON}")
         fi
@@ -940,9 +895,6 @@ echo "[ALL DONE] (backend=${INPAINT_BACKEND}, sfm=${SFM_BACKEND}, fg_decouple=${
 echo "  Trajectory    : ${TRAJ_OUT_DIR}"
 echo "  Blended (HD)  : ${VIDEO_OUT_ROOT}/video_${STAB_TYPE}/gen_blended.mp4"
 if [[ "${FG_DECOUPLE}" == "true" ]]; then
-    if [[ "${NO_PREWARP_FG_ERASE}" != "true" && "${INPAINT_BACKEND}" != "diffusion" ]]; then
-        echo "  Prewarp Clean : ${VIDEO_OUT_ROOT}/video_${STAB_TYPE}/src_bg_clean.mp4"
-    fi
     echo "  Static BG (HD): ${VIDEO_OUT_ROOT}/video_${STAB_TYPE}/bg_clean.mp4"
     echo "  FG Only (HD)  : ${VIDEO_OUT_ROOT}/video_${STAB_TYPE}/fg_only.mp4"
 fi

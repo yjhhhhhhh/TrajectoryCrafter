@@ -631,10 +631,7 @@ def _install_onion_peel_prior_hook(
         )
 
         orig_hole = loc_masks > 0.5
-        # Guard against ProPainter `grid_sample(..., padding_mode='zeros')` returning near-black
-        # out-of-frame border pixels mistakenly marked `updated_masks == 0`: keep them in dead_zone.
-        near_black_oob = loc_imgs.amax(dim=1, keepdim=True) < -0.92
-        dead_zone = orig_hole & ((loc_upd > 0.5) | near_black_oob)
+        dead_zone = orig_hole & (loc_upd > 0.5)
         flow_filled = orig_hole & (~dead_zone)
 
         stats["calls"] += 1
