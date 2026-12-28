@@ -855,6 +855,8 @@ class TrajCrafter:
                 "person, people, human, man, woman, pedestrian, silhouette, shadow, white fog, haze, blurry, out of focus, artifacts",
             )
         )
+        if getattr(opts, "no_auto_bg_prompt", False) and not getattr(opts, "diffueraser_prompt", None) and getattr(opts, "diffueraser_guidance_scale", None) == 0:
+            diffueraser_neg_prompt = ""
         if inpaint_backend == "diffusion":
             print(f"==> [Stabilize] Sliding windows ({len(windows)} chunks): {windows}")
             if opts.prompt is not None:
