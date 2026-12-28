@@ -3,10 +3,13 @@
 # Usage: bash traj_stabilizer/run_walk.sh v1|v2|v2.1 [gpu_id]
 set -euo pipefail
 extra=()
+core=120
 case "${1:-}" in
     v1) sampling=legacy ;;
     v2) sampling=premultiplied ;;
     v2.1) sampling=premultiplied
+          # Limit cached 720p frames to 96 including context on the 24 GiB GPU.
+          core=64
           extra=(--diffueraser-ff-chunking --diffueraser-strict-resolution) ;;
     *) echo "Expected v1, v2 or v2.1" >&2; exit 2 ;;
 esac
@@ -29,5 +32,5 @@ exec bash "$script_dir/run_stabilize_server.sh" "$video" \
     --no-multiframe-bg-fill --inpaint-backend diffueraser \
     --diffueraser-ckpt "Normal CFG 4-Step" --diffueraser-max-img-size 1280 \
     --diffueraser-mask-dilation 0 --diffueraser-subvideo-length 32 \
-    --diffueraser-chunk-core 120 --diffueraser-chunk-context 16 \
+    --diffueraser-chunk-core "$core" --diffueraser-chunk-context 16 \
     --bg-prompt "a van parked on the side of a street, clean empty background, natural realistic texture, sharp focus, photorealistic, no people"
