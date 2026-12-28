@@ -1,23 +1,25 @@
 #!/usr/bin/env bash
 # Reproduce 20261223_1152_walk using the original trajectory and SAM2 instances.
-# Usage: bash traj_stabilizer/run_walk.sh v1|v2|v2.1|v2.2 [gpu_id]
+# Usage: bash traj_stabilizer/run_walk.sh v1|v2|v2.1|v2.2|v4 [gpu_id]
 set -euo pipefail
 extra=()
 ckpt="Normal CFG 4-Step"
-prompt_args=("${prompt_args[@]}")
+prompt_args=(--bg-prompt "a van parked on the side of a street, clean empty background, natural realistic texture, sharp focus, photorealistic, no people")
 core=120
 case "${1:-}" in
     v1) sampling=legacy ;;
     v2) sampling=premultiplied ;;
-    v2.1|v2.2) sampling=premultiplied
+    v2.1|v2.2|v4) sampling=premultiplied
           # Limit cached 720p frames to 96 including context on the 24 GiB GPU.
           core=64
           extra=(--diffueraser-ff-chunking --diffueraser-strict-resolution) ;;
-    *) echo "Expected v1, v2, v2.1 or v2.2" >&2; exit 2 ;;
+    *) echo "Expected v1, v2, v2.1, v2.2 or v4" >&2; exit 2 ;;
 esac
 if [[ "$1" == v2.2 ]]; then
     ckpt="4-Step"
     prompt_args=(--no-auto-bg-prompt --diffueraser-cfg 0)
+elif [[ "$1" == v4 ]]; then
+    extra+=(--visible-bg-only)
 fi
 echo "Walk $1 foreground sampling: $sampling"
 script_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"

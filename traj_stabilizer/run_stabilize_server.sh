@@ -156,6 +156,7 @@ Options:
   --diffueraser-max-img-size <px> DiffuEraser max_img_size for attempt 1 (default: 1280 = 1:1 720p; auto-fallbacks on OOM)
   --diffueraser-ff-chunking       Chunk spatial UNet feed-forward layers
   --diffueraser-strict-resolution Require native warp resolution even on OOM
+  --visible-bg-only              V4: preserve ground near shoes and skip opaque foreground interiors
   --diffueraser-mask-dilation <n> DiffuEraser mask_dilation_iter (default: 0 for zero extra outward expansion)
   --diffueraser-chunk-core <n>    Outer chunk core frames for long-video DiffuEraser (default: 120)
   --diffueraser-chunk-context <n> Symmetric context frames around each DiffuEraser chunk (default: 16)
@@ -250,6 +251,7 @@ while [[ $# -gt 0 ]]; do
         --diffueraser-max-img-size)   DIFFUERASER_MAX_IMG_SIZE="$2"; shift 2 ;;
         --diffueraser-ff-chunking)    DE_MEMORY_ARGS+=(--diffueraser_ff_chunking); shift ;;
         --diffueraser-strict-resolution) DE_MEMORY_ARGS+=(--diffueraser_strict_resolution); shift ;;
+        --visible-bg-only)            DE_MEMORY_ARGS+=(--visible_bg_only); shift ;;
         --diffueraser-mask-dilation)  DIFFUERASER_MASK_DILATION="$2"; shift 2 ;;
         --diffueraser-subvideo-length) DIFFUERASER_SUBVIDEO_LEN="$2"; shift 2 ;;
         --diffueraser-neighbor-length) DIFFUERASER_NEIGHBOR_LEN="$2"; shift 2 ;;

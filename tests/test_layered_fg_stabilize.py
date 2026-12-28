@@ -89,6 +89,30 @@ if __name__ == "__main__":
 
 
 class TestLayeredFGStabilize(unittest.TestCase):
+    def test_visible_background_only(self) -> None:
+        from models.stabilize_utils import preserve_source_ground, prefill_occluded_background
+
+        actor = torch.zeros(1, 1, 48, 48, dtype=torch.bool)
+        actor[:, :, 8:36, 12:32] = True
+        excluded, _ = build_bg_exclusion_and_shadow_masks(actor, bg_dilate_px=3, shadow_extend_px=0)
+        depth = torch.full_like(actor, 4., dtype=torch.float32)
+        depth[excluded] = 2.
+        corrected, blocked, count = preserve_source_ground(depth, actor.float(), actor, excluded, actor)
+        self.assertGreater(count, 0)
+        self.assertFalse(blocked[0, 0, 36, 20])
+        self.assertTrue(blocked[actor].all())
+        self.assertAlmostEqual(corrected[0, 0, 36, 20].item(), 4.)
+        valid = (~actor).half()
+        rgb = (valid * 120).byte().expand(-1, 3, -1, -1).clone()
+        pose = torch.eye(4)[None]
+        hidden = prefill_occluded_background(
+            rgb, valid, {1: actor.float()}, {1: [2.]}, pose, pose, torch.eye(3)[None], "cpu"
+        )
+        self.assertGreater(hidden, 0)
+        self.assertEqual(valid[0, 0, 20, 20], 1)
+        self.assertEqual(valid[0, 0, 20, 13], 0)
+        self.assertEqual(rgb[0, 0, 20, 20], 120)
+
     def test_premultiplied_half_pixel_warp(self) -> None:
         # At x=4, only the red sample at x=4 contributes covered color.
         src = torch.zeros((1, 3, 9, 9), dtype=torch.uint8)

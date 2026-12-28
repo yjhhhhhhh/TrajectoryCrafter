@@ -36,6 +36,8 @@ from models.stabilize_utils import (
     mux_source_audio,
     pad_chunk_to_cogvideo_length,
     prefill_micro_pinholes,
+    preserve_source_ground,
+    prefill_occluded_background,
     probe_video_fps,
     sanitize_background_prompt,
     scale_intrinsics,
@@ -1127,7 +1129,54 @@ class TrajCrafter:
             else f"6DoF warping ({warp_w}x{warp_h}, bicubic={do_bicubic_refine})"
         )
 
-        for i in tqdm(range(n_frames), desc=warp_desc):
+        keep_intermediate = bool(
+            getattr(opts, "keep_intermediate", False)
+            or getattr(opts, "keep_chunks", False)
+        )
+
+        def compute_mattes(source_frames):
+            inst_alphas: dict[int, torch.Tensor] | None = None
+            matanyone_meta: dict = {"enabled": False}
+            if resolved_matanyone_root is not None:
+                mat_work = Path(opts.save_dir) / "_matanyone_tmp"
+                mat_cfg = MatAnyoneRunConfig(
+                    matanyone_root=resolved_matanyone_root,
+                    python_exe=getattr(opts, "matanyone_python", None),
+                    checkpoint_path=(
+                        Path(opts.matanyone_ckpt)
+                        if getattr(opts, "matanyone_ckpt", None)
+                        else None
+                    ),
+                    max_size=int(getattr(opts, "matanyone_max_size", 1080)),
+                    keep_tmp=keep_intermediate,
+                )
+                try:
+                    inst_alphas, matanyone_meta = run_matanyone_alpha_matting(
+                        source_frames,
+                        fg_mask_n1hw,
+                        work_dir=mat_work,
+                        cfg=mat_cfg,
+                        instance_ids_nhw=fg_inst_nhw,
+                    )
+                except MatAnyoneError as exc:
+                    print(
+                        f"==> [WARN] MatAnyone failed ({exc}); "
+                        "falling back cleanly to tightened 2px Guided-Filter matting."
+                    )
+                    matanyone_meta = {"enabled": False, "fallback_error": str(exc)}
+                    inst_alphas = None
+
+            return inst_alphas, matanyone_meta
+
+        visible_only = bool(getattr(opts, "visible_bg_only", False))
+        if visible_only and (
+            is_rot_only or not use_fg_decouple or inpaint_backend != "diffueraser"
+            or crop_ratio or fg_shadow_px or opts.render_only or not do_bicubic_refine
+            or getattr(opts, "no_blend", False) or not fg_inst_depths
+        ):
+            raise ValueError("V4 requires uncropped layered 6DoF DiffuEraser with native shadows and blending")
+
+        for i in tqdm(range(n_frames), desc="Loading source RGB"):
             if need_hd_reload:
                 im_path = pose_data.image_dir / names[i]
                 with Image.open(im_path) as im:
@@ -1145,6 +1194,15 @@ class TrajCrafter:
                 ).permute(2, 0, 1)
                 frames_u8[i] = src_chw_u8
 
+        restored_source = 0
+        if visible_only:
+            inst_alphas, matanyone_meta = compute_mattes(frames_u8)
+            if not inst_alphas or set(inst_alphas) != set(fg_inst_depths):
+                raise RuntimeError("V4 requires MatAnyone mattes for every retained instance")
+            print("==> [V4] Retaining source ground and projected shadows", flush=True)
+
+        for i in tqdm(range(n_frames), desc=warp_desc):
+            src_chw_u8 = frames_u8[i]
             ps_i = pose_s_cpu[i : i + 1].to(opts.device)
             pt_i = pose_t_cpu[i : i + 1].to(opts.device)
             k_i = K_warp_cpu[i : i + 1].to(opts.device)
@@ -1213,7 +1271,16 @@ class TrajCrafter:
                         bg_dilate_px=fg_bg_dilate_px,
                         shadow_extend_px=fg_shadow_px,
                     )
-                    keep_src = (~bg_excl_i) if keep_src is None else (keep_src & (~bg_excl_i))
+                    if visible_only:
+                        alpha = torch.stack([seq[i:i+1] for seq in inst_alphas.values()]).amax(0).to(opts.device)
+                        flying = ~keep_src if keep_src is not None else torch.zeros_like(bg_excl_i)
+                        d_i, rejected, count = preserve_source_ground(
+                            d_i, alpha, fg_mask_n1hw[i:i+1].to(opts.device), bg_excl_i, flying
+                        )
+                        keep_src = ~rejected
+                        restored_source += count
+                    else:
+                        keep_src = (~bg_excl_i) if keep_src is None else (keep_src & (~bg_excl_i))
                 src_mask1: torch.Tensor | None = (
                     keep_src.to(d_i.dtype) if keep_src is not None else None
                 )
@@ -1339,13 +1406,19 @@ class TrajCrafter:
                 json.dumps(crop_stats, indent=2), encoding="utf-8"
             )
 
+        if visible_only:
+            before = int((mask_f16 < 0.5).sum().item())
+            hidden = prefill_occluded_background(
+                cond_u8, mask_f16, inst_alphas, fg_inst_depths, pose_s_cpu,
+                pose_t_cpu, K_warp_cpu, opts.device,
+            )
+            stats = dict(restored_source_pixels=restored_source, holes_before=before,
+                         opaque_prefill=hidden, diffusion_pixels=before - hidden)
+            print(f"==> [V4] {stats}", flush=True)
+            (Path(opts.save_dir) / "visibility.json").write_text(json.dumps(stats, indent=2))
+
         do_blend = not getattr(opts, "no_blend", False)
         do_color_match = not getattr(opts, "no_color_match", False)
-        keep_intermediate = bool(
-            getattr(opts, "keep_intermediate", False)
-            or getattr(opts, "keep_chunks", False)
-        )
-
         # ==================== DiffuEraser / ProPainter Inpainting Backend ====================
         if inpaint_backend in {"diffueraser", "propainter"}:
             save_video(
@@ -1531,36 +1604,8 @@ class TrajCrafter:
                 bg_clean_path = os.path.join(opts.save_dir, "bg_clean.mp4")
                 save_video(blended_hi.permute(1, 2, 3, 0), bg_clean_path, fps=out_fps)
 
-                inst_alphas: dict[int, torch.Tensor] | None = None
-                matanyone_meta: dict = {"enabled": False}
-                if resolved_matanyone_root is not None:
-                    mat_work = Path(opts.save_dir) / "_matanyone_tmp"
-                    mat_cfg = MatAnyoneRunConfig(
-                        matanyone_root=resolved_matanyone_root,
-                        python_exe=getattr(opts, "matanyone_python", None),
-                        checkpoint_path=(
-                            Path(opts.matanyone_ckpt)
-                            if getattr(opts, "matanyone_ckpt", None)
-                            else None
-                        ),
-                        max_size=int(getattr(opts, "matanyone_max_size", 1080)),
-                        keep_tmp=keep_intermediate,
-                    )
-                    try:
-                        inst_alphas, matanyone_meta = run_matanyone_alpha_matting(
-                            frames_hi.permute(1, 0, 2, 3),
-                            fg_mask_n1hw,
-                            work_dir=mat_work,
-                            cfg=mat_cfg,
-                            instance_ids_nhw=fg_inst_nhw,
-                        )
-                    except MatAnyoneError as exc:
-                        print(
-                            f"==> [WARN] MatAnyone failed ({exc}); "
-                            "falling back cleanly to tightened 2px Guided-Filter matting."
-                        )
-                        matanyone_meta = {"enabled": False, "fallback_error": str(exc)}
-                        inst_alphas = None
+                if not visible_only:
+                    inst_alphas, matanyone_meta = compute_mattes(frames_hi.permute(1, 0, 2, 3))
 
                 print(
                     f"==> [Stabilize] Saved pure static background video -> {bg_clean_path}; "

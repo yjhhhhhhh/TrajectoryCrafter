@@ -585,6 +585,10 @@ def get_parser():
         help='Downward foot contact-shadow removal & soft transfer band height in px (0=disable for zero outward hole expansion, default: 0)',
     )
     parser.add_argument(
+        '--visible_bg_only', action='store_true',
+        help='Use projected MatAnyone coverage to limit 6DoF background repair',
+    )
+    parser.add_argument(
         '--fg_sampling', choices=['legacy', 'premultiplied'], default='premultiplied',
         help='Foreground warp sampling mode (legacy V1 or premultiplied RGBA V2)',
     )

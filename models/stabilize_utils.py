@@ -2779,6 +2779,61 @@ def _sample_with_homography(
     return warped, valid_bool.unsqueeze(1)
 
 
+def preserve_source_ground(depth, alpha, sam_mask, exclusion, flying):
+    """Keep measured RGB just outside the actor and repair depth bleed at the shoes."""
+    import torch.nn.functional as F
+
+    subject = sam_mask.bool() | (alpha > 0.02)
+    rows = torch.where(subject.any(dim=(0, 1, 3)))[0]
+    if not rows.numel():
+        return depth, exclusion, 0
+    y = torch.arange(depth.shape[-2], device=depth.device).view(1, 1, -1, 1)
+    feet = y >= rows[-1] - (rows[-1] - rows[0]) * 0.16
+    # Keep one pixel of protection around hair/clothing. At the feet use
+    # the matte boundary directly, retaining even the narrow contact shadow.
+    blocked = torch.where(feet, subject, _morph_dilate_b1hw(subject, 1))
+    nearby = feet & _morph_dilate_b1hw(subject, 6) & ~blocked
+    reliable = ~exclusion & ~blocked & ~flying & (depth > 0.05) & torch.isfinite(depth)
+    weights = F.avg_pool2d(reliable.float(), 17, 1, 8)
+    inv = F.avg_pool2d(torch.where(reliable, depth.float().reciprocal(), 0.0), 17, 1, 8)
+    pavement = weights / inv.clamp_min(1e-6)
+    restore = nearby & (weights > 0.12) & (pavement > 0.05)
+    depth = torch.where(restore, pavement.to(depth.dtype), depth)
+    reject = blocked | (flying & ~restore)
+    recovered = int(((exclusion | flying) & ~reject).sum().item())
+    return depth, reject, recovered
+
+
+def prefill_occluded_background(rgb, valid, alphas, depths, poses_s, poses_t, intrinsics, device):
+    """Restrict diffusion to exposed holes, keeping a four-pixel matte safety band."""
+    hidden_count = 0
+    for i in range(len(rgb)):
+        mask = valid[i:i+1].to(device) > 0.5
+        covered = torch.zeros_like(mask)
+        for oid, sequence in alphas.items():
+            if oid not in depths:
+                continue
+            alpha = sequence[i:i+1].to(device=device, dtype=torch.float32)
+            if not alpha.any():
+                continue
+            transform = compute_planar_billboard_homography(
+                poses_s[i:i+1].to(device), poses_t[i:i+1].to(device),
+                intrinsics[i:i+1].to(device), plane_depth=float(depths[oid][i]),
+            )
+            warped, inside = _sample_with_homography(alpha, transform, mode="bilinear")
+            covered |= inside & (warped >= 0.999)
+        hidden = ~mask & ~_morph_dilate_b1hw(~covered, 4)
+        if not hidden.any():
+            continue
+        # A smooth context under opaque pixels avoids black borders in the VAE.
+        original = rgb[i:i+1].to(device)
+        prior = prefill_holes_for_inpaint_input(original.float() / 255, mask)
+        rgb[i:i+1].copy_(torch.where(hidden, (prior * 255).round().byte(), original))
+        valid[i:i+1].copy_(mask | hidden)
+        hidden_count += int(hidden.sum().item())
+    return hidden_count
+
+
 def warp_and_composite_foreground_layer(
     bg_clean_hi: torch.Tensor,
     src_frames_u8: torch.Tensor,
