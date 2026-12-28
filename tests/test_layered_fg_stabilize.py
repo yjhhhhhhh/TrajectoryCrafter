@@ -89,6 +89,30 @@ if __name__ == "__main__":
 
 
 class TestLayeredFGStabilize(unittest.TestCase):
+    def test_premultiplied_half_pixel_warp(self) -> None:
+        # At x=4, only the red sample at x=4 contributes covered color.
+        src = torch.zeros((1, 3, 9, 9), dtype=torch.uint8)
+        src[:, 2] = 255
+        src[:, :, :, 4] = 0
+        src[:, 0, :, 4] = 200
+        alpha = torch.ones((1, 1, 9, 9))
+        alpha[..., 3] = 0
+        bg = torch.zeros((3, 1, 9, 9), dtype=torch.uint8)
+        bg[1] = 100
+        pose = torch.eye(4)[None]
+        target = pose.clone()
+        target[0, 0, 3] = 0.25
+        K = torch.tensor([[[8., 0., 4.], [0., 8., 4.], [0., 0., 1.]]])
+        comp, stats, layer = warp_and_composite_foreground_layer(
+            bg, src, alpha.bool(), pose, target, K,
+            inst_depths={1: np.array([4.])}, inst_alphas={1: alpha},
+            shadow_extend_px=0, return_fg_only=True,
+        )
+        self.assertEqual(stats["fg_sampling"], "premultiplied")
+        self.assertEqual(layer[:, 0, 4, 4].tolist(), [100, 0, 0])
+        self.assertEqual(comp[:, 0, 4, 4].tolist(), [100, 50, 0])
+        self.assertEqual(comp[:, 0, 4, 0].tolist(), [0, 100, 0])
+
     def setUp(self) -> None:
         self._tmp = tempfile.TemporaryDirectory()
         self.tmp_dir = Path(self._tmp.name)

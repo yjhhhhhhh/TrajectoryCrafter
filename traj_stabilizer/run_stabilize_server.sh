@@ -75,6 +75,7 @@ FG_BG_DILATE="3"              # 3px = cleanly absorbs 1-2px clothing/white rim i
 FG_SHADOW_PX="0"              # 0px = do not carve extra sidewalk band under shoes by default
 FG_MATTE_RADIUS="2"           # Tight 2px RGB Guided-Filter matting (when MatAnyone is off)
 FG_OCCL_MARGIN="0.25"
+FG_SAMPLING="premultiplied"
 FG_MIN_AREA_RATIO="0.005"     # Auto-filter distant background pedestrians (<0.5% screen area)
 FG_MAX_LOCAL_DEPTH_RATIO="0.80" # Auto-filter distant people & glass reflections (depth ~= bg)
 EXTERNAL_FG_MASK_DIR=""
@@ -204,6 +205,7 @@ Options:
   --fg-bg-dilate <px>             Foreground removal dilation (px) on static BG before warp (default: 3)
   --fg-shadow-px <px>             Downward foot contact-shadow band in px (0=off, default: 0)
   --fg-matte-radius <px>          Tight RGB Guided-Filter alpha matting radius (default: 2)
+  --fg-sampling <mode>            legacy (V1) or premultiplied (V2, default)
   --fg-occl-margin <float>        Static-in-front-of-dynamic occlusion depth margin (default: 0.25)
   --fg-min-area <float>           Min screen-area ratio to keep a SAM2 subject (default: 0.005)
   --fg-max-depth-ratio <float>    Max instance/surrounding-BG depth ratio to keep (default: 0.80)
@@ -300,6 +302,7 @@ while [[ $# -gt 0 ]]; do
         --fg-bg-dilate)               FG_BG_DILATE="$2"; shift 2 ;;
         --fg-shadow-px)               FG_SHADOW_PX="$2"; shift 2 ;;
         --fg-matte-radius)            FG_MATTE_RADIUS="$2"; shift 2 ;;
+        --fg-sampling)                FG_SAMPLING="$2"; shift 2 ;;
         --fg-occl-margin)             FG_OCCL_MARGIN="$2"; shift 2 ;;
         --fg-min-area)                FG_MIN_AREA_RATIO="$2"; shift 2 ;;
         --fg-max-depth-ratio)         FG_MAX_LOCAL_DEPTH_RATIO="$2"; shift 2 ;;
@@ -843,6 +846,7 @@ else
         --fg_bg_dilate_px "${FG_BG_DILATE}"
         --fg_shadow_px "${FG_SHADOW_PX}"
         --fg_matte_radius "${FG_MATTE_RADIUS}"
+        --fg_sampling "${FG_SAMPLING}"
         --fg_occl_depth_margin "${FG_OCCL_MARGIN}"
         --fg_min_area_ratio "${FG_MIN_AREA_RATIO}"
         --fg_max_local_depth_ratio "${FG_MAX_LOCAL_DEPTH_RATIO}"

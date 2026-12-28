@@ -2798,8 +2798,9 @@ def warp_and_composite_foreground_layer(
     occl_depth_margin: float = 0.25,
     device: str | torch.device = "cpu",
     return_fg_only: bool = False,
+    fg_sampling: str = "premultiplied",
 ) -> tuple[torch.Tensor, dict[str, Any]] | tuple[torch.Tensor, dict[str, Any], torch.Tensor]:
-    """Warp dynamic foregrounds rigidly (planar billboard homography + bicubic sampling),
+    """Warp dynamic foregrounds rigidly (planar billboard homography + RGBA sampling),
     refine hair/edge alpha via Color Guided Filter + foreground color decontamination,
     preserve grounded foot contact shadows, respect closer static occluders, and composite
     back-to-front onto the clean stabilized static background `bg_clean_hi`.
@@ -2820,6 +2821,8 @@ def warp_and_composite_foreground_layer(
     """
     import torch.nn.functional as F
 
+    if fg_sampling not in ("legacy", "premultiplied"):
+        raise ValueError(f"Unknown foreground sampling mode: {fg_sampling}")
     if bg_clean_hi.ndim != 4 or bg_clean_hi.shape[0] != 3:
         raise ValueError(f"Expected bg_clean_hi [3,N,H,W], got {tuple(bg_clean_hi.shape)}")
     _, n_frames, h, w = bg_clean_hi.shape
@@ -2924,11 +2927,17 @@ def warp_and_composite_foreground_layer(
                 out_size_hw=(h, w),
             )
 
-            # 4. Single-pass bicubic RGB warp + bilinear alpha warp
-            fg_w, fov_ok = _sample_with_homography(fg_clean, H_t2s, mode="bicubic")
-            fg_w = fg_w.clamp(0.0, 1.0)
-            alpha_w, _ = _sample_with_homography(alpha_src, H_t2s, mode="bilinear")
-            alpha_w = torch.where(fov_ok, alpha_w.clamp(0.0, 1.0), torch.zeros_like(alpha_w))
+            # Sample coverage and covered color together so transparent RGB cannot leak.
+            if fg_sampling == "premultiplied":
+                rgba = torch.cat((fg_clean * alpha_src, alpha_src), dim=1)
+                warped, fov_ok = _sample_with_homography(rgba, H_t2s, mode="bilinear")
+                warped = torch.where(fov_ok, warped.clamp(0.0, 1.0), 0.0)
+                fg_pm, alpha_w = warped.split((3, 1), dim=1)
+            else:
+                fg_w, fov_ok = _sample_with_homography(fg_clean, H_t2s, mode="bicubic")
+                fg_w = fg_w.clamp(0.0, 1.0)
+                alpha_w, _ = _sample_with_homography(alpha_src, H_t2s, mode="bilinear")
+                alpha_w = torch.where(fov_ok, alpha_w.clamp(0.0, 1.0), 0.0)
 
             # 5. Soft foot contact-shadow transfer (darken clean ground smoothly under stabilized shoes)
             if int(shadow_extend_px) > 0:
@@ -2967,11 +2976,15 @@ def warp_and_composite_foreground_layer(
                             F.pad(sc_open, (1, 1, 1, 1), mode="replicate"), kernel_size=3, stride=1
                         )
                         alpha_w = alpha_w * (1.0 - sc_soft)
+                        if fg_sampling == "premultiplied":
+                            fg_pm = fg_pm * (1.0 - sc_soft)
 
             total_fg_px += int((alpha_w > 0.5).sum().item())
-            comp = (alpha_w * fg_w + (1.0 - alpha_w) * comp).clamp(0.0, 1.0)
+            if fg_sampling == "legacy":
+                fg_pm = alpha_w * fg_w
+            comp = (fg_pm + (1.0 - alpha_w) * comp).clamp(0.0, 1.0)
             if fg_layer is not None:
-                fg_layer = (alpha_w * fg_w + (1.0 - alpha_w) * fg_layer).clamp(0.0, 1.0)
+                fg_layer = (fg_pm + (1.0 - alpha_w) * fg_layer).clamp(0.0, 1.0)
 
         if frame_had_shadow:
             shadow_frames += 1
@@ -2985,6 +2998,7 @@ def warp_and_composite_foreground_layer(
         "frames_with_contact_shadow": shadow_frames,
         "mean_composited_fg_ratio": float(total_fg_px) / float(max(1, n_frames * h * w)),
         "static_occluder_gated_pixels": int(total_occl_px),
+        "fg_sampling": fg_sampling,
         "matting_method": "matanyone" if inst_alphas else "guided_filter_tight",
         "matte_radius": int(matte_radius),
         "shadow_extend_px": int(shadow_extend_px),
