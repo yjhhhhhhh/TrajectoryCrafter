@@ -68,6 +68,8 @@ class DiffuEraserRunConfig:
     guidance_scale: float | None = None
     keep_attempts: bool = False
     retry_settings: list[tuple[int, int, int, int]] | None = None
+    ff_chunking: bool = False
+    strict_resolution: bool = False
 
 
 def compute_diffueraser_chunks(
@@ -482,6 +484,11 @@ def run_diffueraser_inpainting(
         base_h = round_multiple_of_8(h_hi)
 
     # Downsample mask & depth conservatively to (base_h, base_w)
+    schedule = build_diffueraser_retry_schedule(cfg)
+    if cfg.strict_resolution:
+        schedule = [tier for tier in schedule if tier[0] >= max(base_w, base_h)]
+        if not schedule or (base_w, base_h) != (w_hi, h_hi):
+            raise ValueError("Strict DiffuEraser resolution requires native-size input and retry tiers")
     if (base_h, base_w) != (h_hi, w_hi):
         valid_base = torch.empty((1, n_frames, base_h, base_w), dtype=torch.float32)
         depth_base = (
@@ -535,7 +542,6 @@ def run_diffueraser_inpainting(
         context_frames=int(cfg.chunk_context_frames),
         min_work_frames=MIN_DIFFUERASER_CHUNK_FRAMES,
     )
-    schedule = build_diffueraser_retry_schedule(cfg)
 
     print(
         f"==> [DiffuEraser] frames={n_frames} (warp={w_hi}x{h_hi}, base={base_w}x{base_h}), "
@@ -740,6 +746,8 @@ def run_diffueraser_inpainting(
             "--seed",
             str(int(cfg.seed)),
         ]
+        if cfg.ff_chunking:
+            cmd.append("--ff_chunking")
         if not cfg.blended:
             cmd.append("--no_blend")
         if not cfg.onion_peel_prior:
@@ -776,6 +784,8 @@ def run_diffueraser_inpainting(
                 raise DiffuEraserError(
                     f"DiffuEraser worker failed with non-OOM error (rc={rc}):\n{stdout[-2000:]}"
                 )
+            if attempt_idx == len(schedule):
+                break
             log.warning(
                 "DiffuEraser attempt %d hit OOM (rc=%d). Retrying lower tier...",
                 attempt_idx,
@@ -833,6 +843,9 @@ def run_diffueraser_inpainting(
                 "weights": {k: str(v) for k, v in weights.items()},
                 "attempt_used": attempt_idx,
                 "max_img_size": max_sz,
+                "worker_input_resolution": [att_w, att_h],
+                "ff_chunking": cfg.ff_chunking,
+                "strict_resolution": cfg.strict_resolution,
                 "target_resolution": [base_w, base_h],
                 "warp_resolution": [w_hi, h_hi],
                 "ckpt": cfg.ckpt,

@@ -1,11 +1,14 @@
 #!/usr/bin/env bash
 # Reproduce 20261223_1152_walk using the original trajectory and SAM2 instances.
-# Usage: bash traj_stabilizer/run_walk.sh v1|v2 [gpu_id]
+# Usage: bash traj_stabilizer/run_walk.sh v1|v2|v2.1 [gpu_id]
 set -euo pipefail
+extra=()
 case "${1:-}" in
     v1) sampling=legacy ;;
     v2) sampling=premultiplied ;;
-    *) echo "Expected v1 or v2" >&2; exit 2 ;;
+    v2.1) sampling=premultiplied
+          extra=(--diffueraser-ff-chunking --diffueraser-strict-resolution) ;;
+    *) echo "Expected v1, v2 or v2.1" >&2; exit 2 ;;
 esac
 echo "Walk $1 foreground sampling: $sampling"
 script_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -20,6 +23,7 @@ mkdir "$root/$name"
 exec bash "$script_dir/run_stabilize_server.sh" "$video" \
     --traj-pt "$traj/trajectorycrafter_poses.pt" --out-name "$name" --gpu "${2:-0}" \
     --fg-sampling "$sampling" \
+    "${extra[@]}" \
     --stab-type 6dof --crop-ratio 0 --out-max-res 1280 --flying-pixel-thresh 0.08 \
     --fg-bg-dilate 3 --fg-shadow-px 0 --fg-min-area 0.005 --fg-max-depth-ratio 0.8 \
     --no-multiframe-bg-fill --inpaint-backend diffueraser \

@@ -1408,6 +1408,8 @@ class TrajCrafter:
                     propainter_weights_fallback=Path(pp_fallback_opt) if pp_fallback_opt else None,
                     ckpt=str(getattr(opts, "diffueraser_ckpt", "Normal CFG 4-Step")),
                     max_img_size=int(getattr(opts, "diffueraser_max_img_size", 1280)),
+                    ff_chunking=bool(getattr(opts, "diffueraser_ff_chunking", False)),
+                    strict_resolution=bool(getattr(opts, "diffueraser_strict_resolution", False)),
                     mask_dilate=de_pre_dilate,
                     diffueraser_mask_dilation=de_iter_dilate,
                     fg_depth_gap=fg_depth_gap,

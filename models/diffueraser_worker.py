@@ -479,6 +479,9 @@ class _PromptInjectingPipelineProxy:
                 kw["negative_prompt"] = self._neg_prompt
 
         self.call_count += 1
+        if self.call_count == 1 and isinstance(kw.get("images"), list) and kw["images"]:
+            print(f"[DiffuEraserWorker] Pipeline input WH={kw['images'][0].size}, "
+                  f"window={kw.get('num_frames')}", flush=True)
         self.last_kwargs = {
             "prompt": kw.get("prompt", call_args[0] if call_args and isinstance(call_args[0], (str, list)) else None),
             "negative_prompt": kw.get("negative_prompt"),
@@ -706,6 +709,20 @@ def _install_onion_peel_prior_hook(
     return handle, stats
 
 
+def _enable_spatial_ff_chunking(unet) -> int:
+    """Split the spatial FFN batch, never the motion blocks' H*W batch."""
+    count = 0
+    for module in unet.modules():
+        if type(module).__name__ != "Transformer2DModel":
+            continue
+        for block in module.transformer_blocks:
+            block.set_chunk_feed_forward(chunk_size=1, dim=0)
+            count += 1
+    if not count:
+        raise RuntimeError("FF chunking requested but no spatial Transformer2D blocks found")
+    return count
+
+
 def parse_args() -> argparse.Namespace:
     p = argparse.ArgumentParser(description="DiffuEraser chunked inference worker")
     p.add_argument("--diffueraser_root", type=str, required=True)
@@ -717,6 +734,7 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--pcm_weights_dir", type=str, default=None)
     p.add_argument("--ckpt", type=str, default="2-Step")
     p.add_argument("--max_img_size", type=int, default=960)
+    p.add_argument("--ff_chunking", action="store_true")
     p.add_argument("--mask_dilation_iter", type=int, default=4)
     p.add_argument("--ref_stride", type=int, default=10)
     p.add_argument("--neighbor_length", type=int, default=10)
@@ -924,6 +942,9 @@ def main() -> None:
             args.diffueraser_path,
             ckpt=eff_ckpt,
         )
+        if args.ff_chunking:
+            n_blocks = _enable_spatial_ff_chunking(video_inpainting_sd.unet_main)
+            print(f"[DiffuEraserWorker] Spatial FF chunking: {n_blocks} blocks, size=1, dim=0", flush=True)
         prompt_proxy = _install_diffueraser_prompt_proxy(
             video_inpainting_sd,
             prompt=eff_prompt,
@@ -960,6 +981,8 @@ def main() -> None:
                 f"mask={'deadzone' if ch_id in chunk_deadzone_ready else 'full'})...",
                 flush=True,
             )
+            if args.ff_chunking:
+                torch.cuda.reset_peak_memory_stats()
             video_inpainting_sd.forward(
                 in_vid_mp4,
                 in_msk_mp4,
@@ -972,6 +995,9 @@ def main() -> None:
                 guidance_scale=eff_guidance,
                 blended=not bool(args.no_blend),
             )
+            if args.ff_chunking:
+                print(f"[DiffuEraserWorker] Diffusion chunk {ch_id + 1} peak allocated "
+                      f"{torch.cuda.max_memory_allocated() / 2**30:.2f} GiB", flush=True)
             torch.cuda.empty_cache()
 
         if prompt_proxy is not None and prompt_proxy.call_count > 0:

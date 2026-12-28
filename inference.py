@@ -379,6 +379,14 @@ def get_parser():
         help="DiffuEraser PCM checkpoint preset (default: 'Normal CFG 4-Step', auto-falls back cleanly to '4-Step' -> '2-Step' if missing)",
     )
     parser.add_argument(
+        '--diffueraser_ff_chunking', action='store_true',
+        help='Chunk spatial UNet feed-forward layers along the batch dimension',
+    )
+    parser.add_argument(
+        '--diffueraser_strict_resolution', action='store_true',
+        help='Require native warp resolution and disable lower-resolution OOM retries',
+    )
+    parser.add_argument(
         '--diffueraser_max_img_size',
         type=int,
         default=1280,

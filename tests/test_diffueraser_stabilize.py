@@ -293,6 +293,34 @@ def _create_mock_diffueraser_repo(base_dir: Path, external_weights: bool = False
 
 
 class TestDiffuEraserStabilize(unittest.TestCase):
+    def test_spatial_ff_chunking(self) -> None:
+        from models.diffueraser_worker import _enable_spatial_ff_chunking
+
+        class Block(torch.nn.Module):
+            chunk = None
+
+            def set_chunk_feed_forward(self, chunk_size, dim):
+                self.chunk = (chunk_size, dim)
+
+        class Transformer2DModel(torch.nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.transformer_blocks = torch.nn.ModuleList([Block()])
+
+        spatial, motion = Transformer2DModel(), Block()
+        self.assertEqual(_enable_spatial_ff_chunking(torch.nn.ModuleList([spatial, motion])), 1)
+        self.assertEqual(spatial.transformer_blocks[0].chunk, (1, 0))
+        self.assertIsNone(motion.chunk)
+        with self.assertRaises(RuntimeError):
+            _enable_spatial_ff_chunking(motion)
+
+    def test_strict_resolution_rejects_downscale(self) -> None:
+        root, weights = _create_mock_diffueraser_repo(self.tmp_dir, external_weights=True)
+        cfg = DiffuEraserRunConfig(root, weights_dir=weights, max_img_size=256, strict_resolution=True)
+        with self.assertRaisesRegex(ValueError, "Strict DiffuEraser"):
+            run_diffueraser_inpainting(torch.zeros(3, 1, 64, 320), torch.zeros(1, 1, 64, 320),
+                                       self.tmp_dir / "strict", cfg)
+
     def setUp(self) -> None:
         self._tmp = tempfile.TemporaryDirectory()
         self.tmp_dir = Path(self._tmp.name)

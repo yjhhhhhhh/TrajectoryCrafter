@@ -92,6 +92,7 @@ DEPTH_OVERLAP=""
 DEPTH_VAE_CHUNK="0"
 DIFFUERASER_CKPT="Normal CFG 4-Step"
 DIFFUERASER_MAX_IMG_SIZE="1280"
+DE_MEMORY_ARGS=()
 DIFFUERASER_MASK_DILATION="0"
 DIFFUERASER_SUBVIDEO_LEN="32"
 DIFFUERASER_NEIGHBOR_LEN="10"
@@ -153,6 +154,8 @@ Options:
   --diffueraser-weights <dir>     Optional DiffuEraser weights root (default: <DiffuEraser>/weights or checkpoints/DiffuEraser)
   --diffueraser-ckpt <preset>     DiffuEraser PCM checkpoint preset (default: Normal CFG 4-Step; auto-falls back to 4-Step/2-Step)
   --diffueraser-max-img-size <px> DiffuEraser max_img_size for attempt 1 (default: 1280 = 1:1 720p; auto-fallbacks on OOM)
+  --diffueraser-ff-chunking       Chunk spatial UNet feed-forward layers
+  --diffueraser-strict-resolution Require native warp resolution even on OOM
   --diffueraser-mask-dilation <n> DiffuEraser mask_dilation_iter (default: 0 for zero extra outward expansion)
   --diffueraser-chunk-core <n>    Outer chunk core frames for long-video DiffuEraser (default: 120)
   --diffueraser-chunk-context <n> Symmetric context frames around each DiffuEraser chunk (default: 16)
@@ -245,6 +248,8 @@ while [[ $# -gt 0 ]]; do
         --diffueraser-weights)        DIFFUERASER_WEIGHTS_DIR="$2"; shift 2 ;;
         --diffueraser-ckpt)           DIFFUERASER_CKPT="$2"; shift 2 ;;
         --diffueraser-max-img-size)   DIFFUERASER_MAX_IMG_SIZE="$2"; shift 2 ;;
+        --diffueraser-ff-chunking)    DE_MEMORY_ARGS+=(--diffueraser_ff_chunking); shift ;;
+        --diffueraser-strict-resolution) DE_MEMORY_ARGS+=(--diffueraser_strict_resolution); shift ;;
         --diffueraser-mask-dilation)  DIFFUERASER_MASK_DILATION="$2"; shift 2 ;;
         --diffueraser-subvideo-length) DIFFUERASER_SUBVIDEO_LEN="$2"; shift 2 ;;
         --diffueraser-neighbor-length) DIFFUERASER_NEIGHBOR_LEN="$2"; shift 2 ;;
@@ -739,6 +744,7 @@ TC_CMD=(
     --diffueraser_root "${DIFFUERASER_ROOT}"
     --diffueraser_ckpt "${DIFFUERASER_CKPT}"
     --diffueraser_max_img_size "${DIFFUERASER_MAX_IMG_SIZE}"
+    "${DE_MEMORY_ARGS[@]}"
     --diffueraser_mask_dilation "${DIFFUERASER_MASK_DILATION}"
     --diffueraser_subvideo_length "${DIFFUERASER_SUBVIDEO_LEN}"
     --diffueraser_neighbor_length "${DIFFUERASER_NEIGHBOR_LEN}"
