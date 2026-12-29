@@ -101,7 +101,7 @@ def inverse_depth(obs, relative, k, ground, sx, sy):
     index = row[ok]*(W//8)+col[ok]
     def spread(values):
         g = np.bincount(index, weights=values, minlength=H*W//64).reshape(H//8, W//8)
-        return cv.GaussianBlur(g, (0, 0), 3)
+        return cv.GaussianBlur(g.astype(np.float64), (0, 0), 3)
     density = spread(None)
     sparse = (spread(1/p[ok, 2])+.0001/14)/(density+.0001)
     plane = np.linalg.inv(ground)[2]
